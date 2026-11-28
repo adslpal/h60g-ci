@@ -1,0 +1,123 @@
+# Build the H60G OpenWrt initramfs in the cloud.
+#
+# This workflow lives in a normal (non-fork) repository, so GitHub runs it
+# without the "enable workflows for this fork" gate.  It clones the E2631 kit
+# at build time, bootstraps the pinned OpenWrt base, applies the H60G board
+# layer and compiles.
+#
+# It does NOT flash anything.
+name: Build H60G firmware
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: h60g-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  E2631_TREE: ${{ github.workspace }}/../openwrt
+  E2631_OUT: ${{ github.workspace }}/../out
+  KIT_DIR: ${{ github.workspace }}/../kit
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib gettext git libncurses-dev libssl-dev python3 \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget curl \
+            busybox libelf-dev xsltproc
+
+      - name: Clone the E2631 kit
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Zlion-Y/zte-e2631-openwrt "$KIT_DIR"
+          ls "$KIT_DIR"
+
+      - name: Bootstrap pinned OpenWrt base + E2631 overlay
+        run: |
+          set -euo pipefail
+          cd "$KIT_DIR"
+          make bootstrap
+          echo "tree: $E2631_TREE"
+          ls "$E2631_TREE" | head
+
+      - name: Inject H60G board layer
+        run: |
+          set -euo pipefail
+          test -f h60g-board/apply-h60g.sh || { echo "h60g-board/ missing"; exit 1; }
+          bash h60g-board/apply-h60g.sh "$E2631_TREE"
+
+      - name: Select H60G device and force initramfs
+        run: |
+          set -euo pipefail
+          CFG="$E2631_TREE/.config"
+          test -f "$CFG" || { echo "no .config after bootstrap"; exit 1; }
+          sed -i 's/^CONFIG_TARGET_DEVICE_sanechips_generic_DEVICE_zte_zxhn-e2631=.*/CONFIG_TARGET_DEVICE_sanechips_generic_DEVICE_zte_h60g=y/' "$CFG"
+          sed -i '/^CONFIG_TARGET_DEVICE_sanechips_generic_DEVICE_zte_zxhn-e2631=/d' "$CFG"
+          grep -q '^CONFIG_TARGET_DEVICE_sanechips_generic_DEVICE_zte_h60g=y' "$CFG" || \
+            echo 'CONFIG_TARGET_DEVICE_sanechips_generic_DEVICE_zte_h60g=y' >> "$CFG"
+          grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' "$CFG" || \
+            echo 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' >> "$CFG"
+          ( cd "$E2631_TREE" && make defconfig )
+          echo "---- driver overlay check ----"
+          grep -c 'zx_eth_reg_fops' "$E2631_TREE/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-main.c" || true
+
+      - name: Build (make world)
+        env:
+          KCONFIG_NONINTERACTIVE: "1"
+        run: |
+          set -o pipefail
+          ( cd "$E2631_TREE" && make -j"$(nproc)" world V=s ) 2>&1 | tee world.log
+
+      - name: Collect images
+        run: |
+          set -euo pipefail
+          BINDIR="$E2631_TREE/bin/targets/sanechips/generic"
+          mkdir -p release
+          found=0
+          for f in "$BINDIR"/*initramfs-kernel.bin "$BINDIR"/*initramfs*.bin \
+                   "$BINDIR"/*initramfs*.uImage "$BINDIR"/*initramfs*.itb; do
+            [ -f "$f" ] || continue
+            cp -v "$f" release/h60g-initramfs-kernel.bin; found=1; break
+          done
+          for f in "$BINDIR"/*sysupgrade*.bin; do
+            [ -f "$f" ] || continue
+            cp -v "$f" release/h60g-sysupgrade.bin; break
+          done
+          cp -v "$BINDIR"/zx279128s-zte-h60g.dtb release/h60g.dtb 2>/dev/null || true
+          [ "$found" -eq 1 ] || { echo "no initramfs image!"; ls -la "$BINDIR"; exit 1; }
+          {
+            echo "H60G experimental build"
+            echo "Kit commit: $(git -C "$KIT_DIR" rev-parse HEAD)"
+            echo "Base commit: $(git -C "$E2631_TREE" rev-parse HEAD)"
+            echo "Run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Driver overlay: dma_state 0x1c0 + descriptor dump + reg poke"
+          } > release/SOURCE-INFO.txt
+          ( cd release && sha256sum *.bin SOURCE-INFO.txt > SHA256SUMS )
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h60g-firmware-${{ github.run_id }}
+          path: release/
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h60g-buildlog-${{ github.run_id }}
+          path: world.log
+          if-no-files-found: ignore
+          retention-days: 14
