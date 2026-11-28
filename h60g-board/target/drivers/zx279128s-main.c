@@ -43,13 +43,57 @@
 /* ---- BMU helpers --------------------------------------------------- */
 
 /*
+ * Transmit buffer cache.  Buffer indices arrive here when the receive path
+ * is done with them; transmit takes one, writes the frame into it and puts
+ * it back once the engine reports the descriptor as consumed.  An index
+ * that sits in this cache is not in the BMU free list, so the hardware
+ * cannot hand it to receive at the same time.
+ */
+static bool zx_tx_bp_cache_put(struct zx_eth_adapter *adapter, u16 bp)
+{
+	unsigned long flags;
+	bool ok = false;
+
+	spin_lock_irqsave(&adapter->tx_bp_lock, flags);
+	if (((adapter->tx_bp_head - adapter->tx_bp_tail) &
+	     (ZX_TX_BP_CACHE - 1)) != ZX_TX_BP_CACHE - 1) {
+		adapter->tx_bp_cache[adapter->tx_bp_head & (ZX_TX_BP_CACHE - 1)] = bp;
+		adapter->tx_bp_head++;
+		adapter->tx_bp_recycled++;
+		ok = true;
+	}
+	spin_unlock_irqrestore(&adapter->tx_bp_lock, flags);
+	return ok;
+}
+
+/* Returns the buffer index, or a negative value when the cache is empty. */
+static int zx_tx_bp_cache_get(struct zx_eth_adapter *adapter)
+{
+	unsigned long flags;
+	int bp = -1;
+
+	spin_lock_irqsave(&adapter->tx_bp_lock, flags);
+	if (adapter->tx_bp_head != adapter->tx_bp_tail) {
+		bp = adapter->tx_bp_cache[adapter->tx_bp_tail &
+					  (ZX_TX_BP_CACHE - 1)];
+		adapter->tx_bp_tail++;
+	}
+	spin_unlock_irqrestore(&adapter->tx_bp_lock, flags);
+	return bp;
+}
+
+/*
  * Allocate a buffer from the BMU (caller holds tx_lock).  A request that
  * does not complete in time stays with the BMU, which hands out its
  * buffer later: keep it pending and collect that buffer on the next call,
  * as the vendor driver does.  Starting a new request instead lost one
  * buffer for good with every timeout.
+ *
+ * Unused now: the handshake never completes on this part, transmit takes
+ * its buffers from the receive free path instead.  Kept for the day the
+ * right sequence is found.
  */
-static int zx_bmu_alloc_bp(struct zx_eth_adapter *adapter)
+static int __maybe_unused zx_bmu_alloc_bp(struct zx_eth_adapter *adapter)
 {
 	void __iomem *base = adapter->base;
 	u32 val;
@@ -88,6 +132,13 @@ static int zx_bmu_free_bp(struct zx_eth_adapter *adapter, u16 bp)
 {
 	u32 val;
 	int ret = 0;
+
+	/*
+	 * Keep a handful of indices for transmit before handing the rest back
+	 * to the BMU: this is the only working source of buffers on this part.
+	 */
+	if (bp < ZX_NUM_BUFFERS && zx_tx_bp_cache_put(adapter, bp))
+		return 0;
 
 	spin_lock_bh(&adapter->bmu_free_lock);
 	if (!adapter->bmu_free_slots) {
@@ -511,6 +562,13 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	adapter->tx_complete_cnt = 0;
 	adapter->tx_done_excess = 0;
 	adapter->bmu_free_slots = 0;
+	adapter->tx_bp_head = 0;
+	adapter->tx_bp_tail = 0;
+	adapter->tx_bp_starved = 0;
+	adapter->tx_bp_recycled = 0;
+	adapter->rx_bp_min = 0xffff;
+	adapter->rx_bp_max = 0;
+	memset(adapter->tx_bp_slot, 0xff, sizeof(adapter->tx_bp_slot));
 
 	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING_BASE);
 	/* 0x60 stays as the boot loader leaves it: nothing proves it is a
@@ -597,6 +655,7 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 	u32 pos = readl(adapter->base + ZX_DMA_TX_POS) & 0xffff;
 	u32 done = (pos - adapter->tx_hw_pos) & 0xffff;
 	u32 n = min(done, adapter->tx_pending);
+	u32 i;
 
 	/*
 	 * 0x58 counts finished frames too but clears itself when read, which
@@ -604,6 +663,15 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 	 * position counter is monotonic, so take the advance as the number of
 	 * frames the engine consumed.
 	 */
+	for (i = 0; i < n; i++) {
+		u32 slot = (pos - n + i) & (ZX_NUM_TX_DESC - 1);
+
+		if (adapter->tx_bp_slot[slot] != 0xffff) {
+			zx_tx_bp_cache_put(adapter,
+					   adapter->tx_bp_slot[slot]);
+			adapter->tx_bp_slot[slot] = 0xffff;
+		}
+	}
 	adapter->tx_hw_pos = pos;
 	adapter->tx_complete_cnt += n;
 	adapter->tx_pending -= n;
@@ -654,8 +722,13 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 	}
 	len = skb->len;
-	bp = zx_bmu_alloc_bp(adapter);
-	if (bp < 0 || bp >= ZX_NUM_BUFFERS) {
+	bp = zx_tx_bp_cache_get(adapter);
+	if (bp < 0) {
+		/*
+		 * Nothing to send from yet: the cache fills up as received
+		 * frames are handed back.  Drop it; the stack retries.
+		 */
+		adapter->tx_bp_starved++;
 		spin_unlock_bh(&adapter->tx_lock);
 		dev_dstats_tx_dropped(netdev);
 		dev_kfree_skb_any(skb);
@@ -665,7 +738,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	buf_ptr = (u8 *)adapter->buffer_pool + ((u32)bp * ZX_BUF_SIZE) +
 		  ((adapter->tx_mode & ZX_TX_MODE_BUF0) ? 0 : 16);
 	if (skb_copy_bits(skb, 0, buf_ptr, len)) {
-		zx_bmu_free_bp(adapter, bp);
+		zx_tx_bp_cache_put(adapter, bp);
 		spin_unlock_bh(&adapter->tx_lock);
 		dev_dstats_tx_dropped(netdev);
 		dev_kfree_skb_any(skb);
@@ -681,6 +754,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	 */
 	tx_idx = adapter->tx_cur_idx % ZX_NUM_TX_DESC;
 	adapter->tx_cur_idx = (adapter->tx_cur_idx + 1) & 0xffff;
+	adapter->tx_bp_slot[tx_idx] = (u16)bp;
 	desc = (__le32 *)adapter->tx_ring + tx_idx * (ZX_DESC_SIZE / sizeof(*desc));
 
 	/*
@@ -794,6 +868,12 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 			bp = (((u8 *)desc)[7] >> 1) | ((u16)((u8 *)desc)[8] << 7);
 			len = (le32_to_cpu(desc[3]) >> 2) & 0x3fff;
 			port = (((u8 *)desc)[6] >> 3) ? ((((u8 *)desc)[6] >> 3) - 1) : 0;
+			if (bp < ZX_NUM_BUFFERS) {
+				if (bp < adapter->rx_bp_min)
+					adapter->rx_bp_min = bp;
+				if (bp > adapter->rx_bp_max)
+					adapter->rx_bp_max = bp;
+			}
 
 			if (bp >= ZX_NUM_BUFFERS || len < ETH_HLEN || len > 1536) {
 				u32 scan, idx2, found = 0;
@@ -1268,6 +1348,12 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	seq_printf(s, "bmu_alloc_fail=%u bmu_alloc_late=%u bmu_free_fail=%u bmu_free_slots=%u\n",
 		   adapter->bmu_alloc_fail, adapter->bmu_alloc_late,
 		   adapter->bmu_free_fail, adapter->bmu_free_slots);
+	seq_printf(s, "tx_bp_free=%u tx_bp_starved=%u tx_bp_recycled=%u rx_bp=%u..%u tx_slot=%u\n",
+		   (adapter->tx_bp_head - adapter->tx_bp_tail) &
+		   (ZX_TX_BP_CACHE - 1),
+		   adapter->tx_bp_starved, adapter->tx_bp_recycled,
+		   adapter->rx_bp_min, adapter->rx_bp_max,
+		   adapter->tx_cur_idx % ZX_NUM_TX_DESC);
 
 	for (i = 0; i < 0x100; i += 4)
 		seq_printf(s, "bmu+%03x=%08x\n", i,
@@ -1285,12 +1371,15 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 
 	/* Descriptor rings, so it is visible whether the hardware consumed
 	 * them: the first word of a used TX slot loses its 0x80 status bit.
+	 * The eight slots printed are the ones transmit used last, not the
+	 * first eight, so the frame that is stuck is always in the output.
 	 */
 	for (i = 0; i < 8; i++) {
+		u32 slot = (adapter->tx_cur_idx - 8 + i) & (ZX_NUM_TX_DESC - 1);
 		__le32 *d = (__le32 *)adapter->tx_ring +
-			    i * (ZX_DESC_SIZE / sizeof(__le32));
+			    slot * (ZX_DESC_SIZE / sizeof(__le32));
 
-		seq_printf(s, "txd%d=%08x %08x %08x %08x\n", i,
+		seq_printf(s, "txd%d=%08x %08x %08x %08x\n", slot,
 			   le32_to_cpu(d[0]), le32_to_cpu(d[1]),
 			   le32_to_cpu(d[2]), le32_to_cpu(d[3]));
 	}
@@ -1562,6 +1651,7 @@ static int zx_eth_probe(struct platform_device *pdev)
 	 */
 	adapter->tx_mode = 1;
 	spin_lock_init(&adapter->tx_lock);
+	spin_lock_init(&adapter->tx_bp_lock);
 	spin_lock_init(&adapter->bmu_free_lock);
 	mutex_init(&adapter->ppe_lock);
 	spin_lock_init(&adapter->trap_lock);
