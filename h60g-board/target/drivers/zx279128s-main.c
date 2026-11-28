@@ -507,7 +507,9 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	adapter->bmu_free_slots = 0;
 
 	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING_BASE);
-	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
+	/* 0x60 stays as the boot loader leaves it: nothing proves it is a
+	 * second ring, and pointing it at the same one could double-send.
+	 */
 	writel(0x00400040,             base + ZX_DMA_RING_CFG);
 	readl(base + ZX_DMA_TX_DONE);
 
