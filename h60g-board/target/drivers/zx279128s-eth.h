@@ -151,6 +151,14 @@
 #define ZX_DMA_TX_RING		(ZX_DMA_BASE + 0x60)	/* second ring, same layout */
 #define ZX_DMA_TX_START		(ZX_DMA_BASE + 0x64)
 /*
+ * {head:16, tail:16} free running counters.  The boot loader leaves both at
+ * the number of frames it has sent, which makes tail the more likely way to
+ * tell the engine that a descriptor is ready.  The driver only ever poked
+ * 0x64, and the engine never consumed a single entry, so tx_mode bit 2
+ * pushes tail as well.
+ */
+#define ZX_DMA_TX_TAIL		(ZX_DMA_BASE + 0x5c)
+/*
  * Frames sent, cleared by the read.  0x68 looks like the vendor's completion
  * count and is what the ported driver used, but it never moves on this part:
  * the bootloader keeps it at zero while it transmits happily, and 0x58
