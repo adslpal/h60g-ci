@@ -496,8 +496,13 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	/* 5. DMA descriptor rings */
 	memset(adapter->tx_ring, 0, ZX_NUM_TX_DESC * ZX_DESC_SIZE);
 	memset(adapter->rx_ring, 0, ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE);
-	adapter->tx_cur_idx = 0;
+	/*
+	 * The engine position survives the hand over from the boot loader,
+	 * so start the ring where the engine already is: slot 0 is very
+	 * likely not the one it is looking at.
+	 */
 	adapter->tx_hw_pos = readl(base + ZX_DMA_TX_POS) & 0xffff;
+	adapter->tx_cur_idx = adapter->tx_hw_pos;
 	for (i = 0; i < ZX_RX_QUEUES; i++) {
 		adapter->rx_cur_idx[i] = 0;
 		adapter->rx_synced[i] = false;
@@ -621,7 +626,6 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	unsigned int len = skb->len;
 	__le32 *desc;
 	u32 tx_idx;
-	u32 hw_pos;
 	u8 *buf_ptr;
 	int bp;
 
@@ -669,15 +673,14 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	/*
-	 * 硬件按 DMA+0x5c 那个自由运行帧计数器在环里走, 只认计数器指向的
-	 * 那一格; 遇到没有 0x80 的描述符就停下等。计数器只读, 复位也不清,
-	 * 所以 U-Boot 发过的帧数会带进内核 (TFTP 传完 18MiB 内核后是 10093)。
-	 * 驱动若从 idx 0 开始写, 硬件永远停在 10093 % 64 = 45 那一格空位上,
-	 * 一个描述符都不取 —— 这就是 TX 完全发不出去的原因。把硬件当前位置
-	 * 当作下一条描述符的写入索引, 两边就对上了。
+	 * The slot to fill is the driver's own tail, not the engine position:
+	 * the engine position only moves when it takes a descriptor, so using
+	 * it here would overwrite the same slot again whenever two frames are
+	 * queued back to back.  tx_cur_idx is seeded with the engine position
+	 * at probe time and wraps like the 16 bit counter it mirrors.
 	 */
-	hw_pos = readl(base + ZX_DMA_TX_POS) & 0xffff;
-	tx_idx = hw_pos % ZX_NUM_TX_DESC;
+	tx_idx = adapter->tx_cur_idx % ZX_NUM_TX_DESC;
+	adapter->tx_cur_idx = (adapter->tx_cur_idx + 1) & 0xffff;
 	desc = (__le32 *)adapter->tx_ring + tx_idx * (ZX_DESC_SIZE / sizeof(*desc));
 
 	/*
@@ -733,20 +736,14 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	dma_wmb();
-	adapter->tx_cur_idx = hw_pos + 1;
-	if (adapter->tx_mode & ZX_TX_MODE_TAIL) {
-		/*
-		 * Same descriptor, but announce it the way a ring with free
-		 * running counters expects: head stays whatever the engine
-		 * reports, tail follows the frame we just queued.
-		 */
-		u32 v = readl(base + ZX_DMA_TX_TAIL);
-		u32 head = v & 0xffff;
-		u32 tail = adapter->tx_cur_idx & 0xffff;
-
-		writel((tail << 16) | head, base + ZX_DMA_TX_TAIL);
-	}
-	writel(1, base + ZX_DMA_TX_START);
+	/*
+	 * Ring the doorbell, one descriptor at a time, exactly as the boot
+	 * loader does: the register takes a count of descriptors to hand to
+	 * the engine, and the engine starts at the slot its position counter
+	 * points to.  Nothing else on this part kicks the transmitter - 0x64,
+	 * which the driver used to write, is inert.
+	 */
+	writel(1, base + ZX_DMA_TX_KICK);
 
 	adapter->tx_pending++;
 	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT) {
