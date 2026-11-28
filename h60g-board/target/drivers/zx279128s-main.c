@@ -497,6 +497,7 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	memset(adapter->tx_ring, 0, ZX_NUM_TX_DESC * ZX_DESC_SIZE);
 	memset(adapter->rx_ring, 0, ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE);
 	adapter->tx_cur_idx = 0;
+	adapter->tx_hw_pos = readl(base + ZX_DMA_TX_POS) & 0xffff;
 	for (i = 0; i < ZX_RX_QUEUES; i++) {
 		adapter->rx_cur_idx[i] = 0;
 		adapter->rx_synced[i] = false;
@@ -588,11 +589,17 @@ static void zx_tx_kick(struct zx_eth_adapter *adapter)
 
 static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 {
-	u32 done = readl(adapter->base + ZX_DMA_TX_DONE) & 0xffff;
+	u32 pos = readl(adapter->base + ZX_DMA_TX_POS) & 0xffff;
+	u32 done = (pos - adapter->tx_hw_pos) & 0xffff;
 	u32 n = min(done, adapter->tx_pending);
 
-	if (unlikely(done > adapter->tx_pending))
-		adapter->tx_done_excess += done - adapter->tx_pending;
+	/*
+	 * 0x58 counts finished frames too but clears itself when read, which
+	 * made it useless for accounting once anything else read it.  The
+	 * position counter is monotonic, so take the advance as the number of
+	 * frames the engine consumed.
+	 */
+	adapter->tx_hw_pos = pos;
 	adapter->tx_complete_cnt += n;
 	adapter->tx_pending -= n;
 	if (adapter->tx_pending < ZX_TX_QUEUE_LIMIT) {
@@ -614,6 +621,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	unsigned int len = skb->len;
 	__le32 *desc;
 	u32 tx_idx;
+	u32 hw_pos;
 	u8 *buf_ptr;
 	int bp;
 
@@ -650,7 +658,8 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 	}
 
-	buf_ptr = (u8 *)adapter->buffer_pool + ((u32)bp * ZX_BUF_SIZE) + 16;
+	buf_ptr = (u8 *)adapter->buffer_pool + ((u32)bp * ZX_BUF_SIZE) +
+		  ((adapter->tx_mode & ZX_TX_MODE_BUF0) ? 0 : 16);
 	if (skb_copy_bits(skb, 0, buf_ptr, len)) {
 		zx_bmu_free_bp(adapter, bp);
 		spin_unlock_bh(&adapter->tx_lock);
@@ -659,36 +668,51 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 	}
 
-	tx_idx = adapter->tx_cur_idx % ZX_NUM_TX_DESC;
+	/*
+	 * 硬件按 DMA+0x5c 那个自由运行帧计数器在环里走, 只认计数器指向的
+	 * 那一格; 遇到没有 0x80 的描述符就停下等。计数器只读, 复位也不清,
+	 * 所以 U-Boot 发过的帧数会带进内核 (TFTP 传完 18MiB 内核后是 10093)。
+	 * 驱动若从 idx 0 开始写, 硬件永远停在 10093 % 64 = 45 那一格空位上,
+	 * 一个描述符都不取 —— 这就是 TX 完全发不出去的原因。把硬件当前位置
+	 * 当作下一条描述符的写入索引, 两边就对上了。
+	 */
+	hw_pos = readl(base + ZX_DMA_TX_POS) & 0xffff;
+	tx_idx = hw_pos % ZX_NUM_TX_DESC;
 	desc = (__le32 *)adapter->tx_ring + tx_idx * (ZX_DESC_SIZE / sizeof(*desc));
 
 	/*
 	 * Directed egress to the port's TM queue: the switch does not forward
 	 * between ports, the Linux bridge does, one netdev per port.
 	 *
-	 * The engine never read this ring until the base register was fixed, so
-	 * the layout was never validated against hardware.  Four candidates,
-	 * selected at run time from tx_mode:
+	 * Layout 0 is what the ported driver has always written; it never put
+	 * anything on the wire.  Layouts 1 and 2 copy the boot loader, whose
+	 * transmit is known to work on this board.  Dumping the ring while it
+	 * pinged (rev48) gave, for a 42 byte ARP and a 74 byte ICMP:
 	 *
-	 *   0  what the ported driver has always written
-	 *   1  what the boot loader leaves in its working ring, sent to the
-	 *      port's own egress queue
-	 *   2  the same, on the boot loader's fixed queue
-	 *   3  the receive layout, mirrored
+	 *        d0 = 02000080            0x80 | queue << 20
+	 *        d1 = 20010000            0x10000 | (bp & 0x7f) << 25
+	 *        d2 = 80000000 / 80000200 0x80000000 (valid) |
+	 *                                 (ceil(len / 64) - 1) << 9 |
+	 *                                 bp >> 7
+	 *        d3 = 000000aa / 0000012a  0x2 | len << 2
 	 *
-	 * Bit 2 (values 4..7) keeps the chosen layout and additionally pushes
-	 * the {head,tail} counters at 0x5c.
+	 * So the length does live in d3 (<<2, low bits 0b10, not 0b11) and
+	 * d2 carries a validity bit 31 that the ported layout never set.
+	 *
+	 * Layout 3 is the receive layout mirrored, kept for comparison.
 	 */
 	switch (adapter->tx_mode & 3) {
 	case 1:
 	case 2:
 		desc[0] = cpu_to_le32(0x80 |
-				      (((adapter->tx_mode & 3) == 2 ? 32 :
+				      (((adapter->tx_mode & 3) == 1 ?
+					ZX_TX_QUEUE_BOOT :
 					ZX_PORT_TX_QUEUE(priv->port)) << 20));
-		desc[1] = cpu_to_le32(0x10000);
-		desc[2] = cpu_to_le32(0x80000000 | (len & 0x7ff));
-		desc[3] = cpu_to_le32(0x000000aa);
-		((u8 *)desc)[7] = (u8)((bp & 0x7f) << 1);
+		desc[1] = cpu_to_le32(0x10000 | ((u32)(bp & 0x7f) << 25));
+		desc[2] = cpu_to_le32(0x80000000 |
+				      ((((u32)len - 1) >> 6) << 9) |
+				      ((u32)bp >> 7));
+		desc[3] = cpu_to_le32(0x2 | ((u32)len << 2));
 		break;
 	case 3:
 		desc[0] = cpu_to_le32(0x80 | (ZX_PORT_TX_QUEUE(priv->port) << 20));
@@ -709,8 +733,8 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	dma_wmb();
-	adapter->tx_cur_idx++;
-	if (adapter->tx_mode & 4) {
+	adapter->tx_cur_idx = hw_pos + 1;
+	if (adapter->tx_mode & ZX_TX_MODE_TAIL) {
 		/*
 		 * Same descriptor, but announce it the way a ring with free
 		 * running counters expects: head stays whatever the engine
@@ -1384,7 +1408,7 @@ static ssize_t zx_eth_txmode_write(struct file *f, const char __user *ubuf,
 	if (copy_from_user(buf, ubuf, len))
 		return -EFAULT;
 	buf[len] = '\0';
-	if (kstrtouint(buf, 0, &mode) || mode > 7)
+	if (kstrtouint(buf, 0, &mode) || mode > 15)
 		return -EINVAL;
 	adapter->tx_mode = mode;
 	return len;
@@ -1534,6 +1558,12 @@ static int zx_eth_probe(struct platform_device *pdev)
 		return adapter->irq;
 
 	adapter->dev = dev;
+	/*
+	 * Default to the boot loader's descriptor layout on the boot loader's
+	 * egress queue: that combination is the only one seen working on this
+	 * board.  tx_mode can override it from debugfs at run time.
+	 */
+	adapter->tx_mode = 1;
 	spin_lock_init(&adapter->tx_lock);
 	spin_lock_init(&adapter->bmu_free_lock);
 	mutex_init(&adapter->ppe_lock);
