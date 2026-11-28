@@ -506,7 +506,7 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	adapter->tx_done_excess = 0;
 	adapter->bmu_free_slots = 0;
 
-	writel((u32)adapter->buf_pool_dma + ZX_AREA50_OFFSET, base + ZX_DMA_AREA50);
+	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING_BASE);
 	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
 	writel(0x00400040,             base + ZX_DMA_RING_CFG);
 	readl(base + ZX_DMA_TX_DONE);
@@ -661,16 +661,47 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	desc = (__le32 *)adapter->tx_ring + tx_idx * (ZX_DESC_SIZE / sizeof(*desc));
 
 	/*
-	 * Directed egress to the port's TM queue.  The switch does not
-	 * forward between ports: the Linux bridge does, one netdev per port.
+	 * Directed egress to the port's TM queue: the switch does not forward
+	 * between ports, the Linux bridge does, one netdev per port.
+	 *
+	 * The engine never read this ring until the base register was fixed, so
+	 * the layout was never validated against hardware.  Four candidates,
+	 * selected at run time from tx_mode:
+	 *
+	 *   0  what the ported driver has always written
+	 *   1  what the boot loader leaves in its working ring, sent to the
+	 *      port's own egress queue
+	 *   2  the same, on the boot loader's fixed queue
+	 *   3  the receive layout, mirrored
 	 */
-	desc[0] = cpu_to_le32(0x80 | (ZX_PORT_TX_QUEUE(priv->port) << 20));
-	desc[3] = cpu_to_le32(0x3 | ((len & 0x3fff) << 2));
-	desc[1] = cpu_to_le32(0x10000);
-	desc[2] = cpu_to_le32(0x21000000 | ((len & 0x3fff) << 9));
-
-	((u8 *)desc)[7] = (u8)((bp & 0x7f) << 1);
-	((u8 *)desc)[8] = (u8)(bp >> 7);
+	switch (adapter->tx_mode) {
+	case 1:
+	case 2:
+		desc[0] = cpu_to_le32(0x80 |
+				      ((adapter->tx_mode == 2 ? 32 :
+					ZX_PORT_TX_QUEUE(priv->port)) << 20));
+		desc[1] = cpu_to_le32(0x10000);
+		desc[2] = cpu_to_le32(0x80000000 | (len & 0x7ff));
+		desc[3] = cpu_to_le32(0x000000aa);
+		((u8 *)desc)[7] = (u8)((bp & 0x7f) << 1);
+		break;
+	case 3:
+		desc[0] = cpu_to_le32(0x80 | (ZX_PORT_TX_QUEUE(priv->port) << 20));
+		desc[1] = cpu_to_le32(0x10000);
+		desc[2] = cpu_to_le32(0x21000000 | ((len & 0x3fff) << 16));
+		desc[3] = cpu_to_le32(0x3 | ((len & 0x3fff) << 2));
+		((u8 *)desc)[7] = (u8)((bp & 0x7f) << 1);
+		((u8 *)desc)[8] = (u8)(bp >> 7);
+		break;
+	default:
+		desc[0] = cpu_to_le32(0x80 | (ZX_PORT_TX_QUEUE(priv->port) << 20));
+		desc[3] = cpu_to_le32(0x3 | ((len & 0x3fff) << 2));
+		desc[1] = cpu_to_le32(0x10000);
+		desc[2] = cpu_to_le32(0x21000000 | ((len & 0x3fff) << 9));
+		((u8 *)desc)[7] = (u8)((bp & 0x7f) << 1);
+		((u8 *)desc)[8] = (u8)(bp >> 7);
+		break;
+	}
 
 	dma_wmb();
 	writel(1, base + ZX_DMA_TX_START);
@@ -1163,7 +1194,7 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		ZX_TM_BUF_START, ZX_TM_BUF_END, ZX_BMU_CTRL,
 		ZX_BMU_FREE_STATUS,
 		ZX_DMA_CTRL, ZX_DMA_RING_CFG,
-		ZX_DMA_AREA50, ZX_DMA_TX_RING,
+		ZX_DMA_TX_RING_BASE, ZX_DMA_TX_RING,
 		ZX_DMA_TX_START,
 		ZX_RX_REL_CTRL, ZX_RX_REL_DATA,
 		ZX_MAC_PORT(0), ZX_MAC_PORT(1), ZX_MAC_PORT(2),
@@ -1203,14 +1234,12 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	for (i = 0; i < 0x100; i += 4)
 		seq_printf(s, "bmu+%03x=%08x\n", i,
 			   readl(adapter->base + ZX_BMU_BASE + i));
-	/* Reading 0x68 (TX done) would clear the count of sent frames.
+	/* Reading the frame counter clears it, so skip it in the sweep.
 	 * The range reaches 0x1c0: the boot loader leaves a block of queue
-	 * configuration at 0x13c..0x1ac that this driver never writes, and it
-	 * is the only part of the DMA window that differs from a working
-	 * boot-loader setup.
+	 * configuration at 0x13c..0x1ac that this driver never writes.
 	 */
 	for (i = 0; i < 0x1c0; i += 4) {
-		if (i == 0x68)
+		if (i == ZX_DMA_TX_DONE - ZX_DMA_BASE)
 			continue;
 		seq_printf(s, "dma+%03x=%08x\n", i,
 			   readl(adapter->base + ZX_DMA_BASE + i));
@@ -1309,6 +1338,50 @@ static const struct file_operations zx_eth_reg_fops = {
 };
 
 /*
+ * Transmit descriptor layout.  The engine only started reading the ring
+ * after the base register was corrected, so the layout has never been
+ * confirmed against the hardware; this lets one boot try them all.
+ *
+ *   cat tx_mode                 print the layout in use
+ *   echo 1 > tx_mode            use the boot loader's layout
+ */
+static ssize_t zx_eth_txmode_read(struct file *f, char __user *ubuf,
+				  size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char buf[8];
+	int n = scnprintf(buf, sizeof(buf), "%u\n", adapter->tx_mode);
+
+	return simple_read_from_buffer(ubuf, len, off, buf, n);
+}
+
+static ssize_t zx_eth_txmode_write(struct file *f, const char __user *ubuf,
+				   size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char buf[8];
+	unsigned int mode;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (kstrtouint(buf, 0, &mode) || mode > 3)
+		return -EINVAL;
+	adapter->tx_mode = mode;
+	return len;
+}
+
+static const struct file_operations zx_eth_txmode_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_txmode_read,
+	.write	= zx_eth_txmode_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
  * The board DTS inherited its ethernet interrupt number from a different
  * SoC, and on this board the TM interrupt is raised but never becomes
  * pending in the GIC, which is why this driver currently polls.  The
@@ -1392,6 +1465,7 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_devm_seqfile(adapter->dev, "dma_state", dir,
 				    zx_eth_dma_state_show);
 	debugfs_create_file("reg", 0600, dir, adapter, &zx_eth_reg_fops);
+	debugfs_create_file("tx_mode", 0600, dir, adapter, &zx_eth_txmode_fops);
 	adapter->gicd = devm_ioremap(adapter->dev, ZX_GIC_DIST_BASE, 0x1000);
 	if (adapter->gicd)
 		debugfs_create_devm_seqfile(adapter->dev, "irq_probe", dir,
