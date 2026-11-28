@@ -139,9 +139,24 @@
 #define ZX_DMA_RX_IRQ_TIMER	(ZX_DMA_BASE + 0x30)	/* in 20 ns ticks */
 #define ZX_DMA_RX_IRQ_FRAMES	(ZX_DMA_BASE + 0x34)
 #define ZX_DMA_RING_CFG		(ZX_DMA_BASE + 0x3c)
-#define ZX_DMA_AREA50		(ZX_DMA_BASE + 0x50)	/* 1 MiB area, use unknown */
-#define ZX_DMA_TX_RING		(ZX_DMA_BASE + 0x60)	/* ring of frames to send */
+/*
+ * 0x50 is the register the transmit engine actually reads the ring address
+ * from.  Measured on the board: with the bootloader's value in it, TFTP
+ * works; point it at any other RAM and the very next transmit dies.  The
+ * driver used to write an unused arena area here and the real ring address
+ * to 0x60, so the engine walked over memory nobody had filled and never
+ * sent a frame.
+ */
+#define ZX_DMA_TX_RING_BASE	(ZX_DMA_BASE + 0x50)
+#define ZX_DMA_TX_RING		(ZX_DMA_BASE + 0x60)	/* second ring, same layout */
 #define ZX_DMA_TX_START		(ZX_DMA_BASE + 0x64)
+/*
+ * Frames sent, cleared by the read.  0x68 looks like the vendor's completion
+ * count and is what the ported driver used, but it never moves on this part:
+ * the bootloader keeps it at zero while it transmits happily, and 0x58
+ * advances by exactly the number of frames sent.
+ */
+#define ZX_DMA_TX_DONE		(ZX_DMA_BASE + 0x58)
 #define ZX_DMA_RX_QUEUE_CNT(q)	(ZX_DMA_BASE + 0x100 + ((q) * 4))
 
 /* Packet processor */
@@ -219,8 +234,8 @@
 #define ZX_TAB1_ENTRIES		512
 
 /* DMA descriptor rings */
-#define ZX_NUM_TX_DESC		1024
-#define ZX_TX_QUEUE_LIMIT	256
+#define ZX_NUM_TX_DESC		64	/* RING_CFG reads back 0x40 */
+#define ZX_TX_QUEUE_LIMIT	60	/* leave the ring a free slot */
 #define ZX_TX_POLL_US		250	/* see zx_tx_kick() */
 /* NAPI poll period used when the TM interrupt does not reach the GIC */
 #define ZX_POLL_US		1000
@@ -245,7 +260,6 @@
 /* RX ring of queue q at ZX_RX_OFFSET + q * 16 KiB (1024 descriptors) */
 #define ZX_RX_QUEUE_STRIDE	0x4000
 #define ZX_RX_QUEUES		8
-#define ZX_DMA_TX_DONE		(ZX_DMA_BASE + 0x68)
 
 struct zx_eth_adapter;
 
@@ -292,6 +306,8 @@ struct zx_eth_adapter {
 	struct hrtimer		poll_timer;
 	/* The GIC distributor, ioremapped for the irq_probe debug file */
 	void __iomem		*gicd;
+	/* Transmit descriptor layout, selectable at run time, see tx_mode */
+	u32			tx_mode;
 	u32			irq_hits;
 	u32			poll_ticks;
 
