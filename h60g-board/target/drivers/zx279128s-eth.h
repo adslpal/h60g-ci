@@ -165,6 +165,14 @@
  * advances by exactly the number of frames sent.
  */
 #define ZX_DMA_TX_DONE		(ZX_DMA_BASE + 0x58)
+/*
+ * Free running frame counter that the engine uses as its ring position: it
+ * only ever looks at the slot this counter points to and stops on the first
+ * descriptor without the 0x80 bit.  Read only - a global reset and a
+ * RING_CFG off/on cycle both leave it untouched, so whatever the boot loader
+ * sent stays in it across the hand over.
+ */
+#define ZX_DMA_TX_POS		(ZX_DMA_BASE + 0x5c)
 #define ZX_DMA_RX_QUEUE_CNT(q)	(ZX_DMA_BASE + 0x100 + ((q) * 4))
 
 /* Packet processor */
@@ -275,6 +283,16 @@ struct zx_eth_adapter;
 #define ZX_NUM_PORTS		5
 /* TM egress queue of switch port p (as in the vendor driver) */
 #define ZX_PORT_TX_QUEUE(p)	(40 + (p))
+/* The queue the boot loader uses while TFTP is working, see rev48 */
+#define ZX_TX_QUEUE_BOOT	32
+
+/*
+ * tx_mode bit 2: also push the {head,tail} counters at 0x5c.
+ * tx_mode bit 3: put the frame at the very start of the buffer page instead
+ *                of at +16 (the offset every received frame is read from).
+ */
+#define ZX_TX_MODE_TAIL		4
+#define ZX_TX_MODE_BUF0		8
 /* MACs the Linux bridge moved away from a switch port, queued for removal */
 #define ZX_SW_FDB_QUEUE		16
 
@@ -336,6 +354,7 @@ struct zx_eth_adapter {
 	dma_addr_t		tab1_dma;
 
 	u32			tx_cur_idx;
+	u32			tx_hw_pos;		/* last engine position seen */
 	u32			tx_pending;
 	u32			tx_complete_cnt;
 	u32			tx_done_excess;
