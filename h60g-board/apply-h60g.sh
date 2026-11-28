@@ -202,13 +202,23 @@ echo "kernel is zImage+appended-DTB, ih_load=0x48008000 (AUTO_ZRELADDR unpacks t
 #     whether the hardware consumed the rings
 #   * a "reg" debugfs file:  echo "r 350060" > reg ; cat reg
 #                            echo "w 350064 1" > reg
-# Delete target/drivers/zx279128s-main.c to build the pristine driver again.
-DRV_SRC="$HERE/target/drivers/zx279128s-main.c"
+#   * an "irq_probe" debugfs file: unmask the TM sources, scan GICD_ISPENDR
+#     for 200 ms and print whichever IRQ goes pending (the DTS interrupt number
+#     was inherited from another SoC and has never been verified)
+#   * NAPI is scheduled by a 1 ms timer while a port is up, because the TM
+#     interrupt never reaches the GIC and without an ISR the TX completion is
+#     never reclaimed and the BMU runs dry
+# Delete target/drivers/*.c and *.h to build the pristine driver again.
+DRV_SRC="$HERE/target/drivers"
 DRV_DST="$TREE/target/linux/sanechips/files/drivers/net/ethernet/zte"
-if [ -f "$DRV_SRC" ]; then
+if [ -n "$(ls -A "$DRV_SRC" 2>/dev/null)" ]; then
 	[ -d "$DRV_DST" ] || { echo "driver dir missing: $DRV_DST" >&2; exit 1; }
-	cp "$DRV_SRC" "$DRV_DST/zx279128s-main.c"
-	echo "driver: bring-up overlay applied (dma_state 0x1c0 + descriptor dump + reg poke)"
+	for f in "$DRV_SRC"/*.c "$DRV_SRC"/*.h; do
+		[ -f "$f" ] || continue
+		cp "$f" "$DRV_DST/$(basename "$f")"
+		echo "  overlay: $(basename "$f")"
+	done
+	echo "driver: bring-up overlay applied (debugfs + NAPI timer poll)"
 else
 	echo "driver: pristine (no overlay in h60g-board/target/drivers/)"
 fi
