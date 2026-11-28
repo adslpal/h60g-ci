@@ -1399,6 +1399,32 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 			   le32_to_cpu(d[0]), le32_to_cpu(d[1]),
 			   le32_to_cpu(d[2]), le32_to_cpu(d[3]));
 	}
+	/*
+	 * Which slots does the hardware actually fill?  rx_bad > 0 with every
+	 * printed slot zero means the engine counts frames but the slot the
+	 * driver looks at is empty, i.e. the two do not agree about where the
+	 * ring starts.  Scanning the whole ring separates that from "the
+	 * engine never wrote anything at all" (n=0).
+	 */
+	{
+		__le32 *d = (__le32 *)adapter->rx_ring;
+		int q, k, first = -1, last = -1, n = 0;
+
+		for (q = 0; q < ZX_RX_QUEUES; q++)
+			for (k = 0; k < ZX_NUM_RX_DESC; k++) {
+				__le32 *e = d + ((q * ZX_NUM_RX_DESC + k) *
+						 (ZX_DESC_SIZE / sizeof(__le32)));
+
+				if (e[0] | e[1] | e[2] | e[3]) {
+					if (first < 0)
+						first = q * ZX_NUM_RX_DESC + k;
+					last = q * ZX_NUM_RX_DESC + k;
+					n++;
+				}
+			}
+		seq_printf(s, "rx_nonzero first=%d last=%d n=%d ring=%pad\n",
+			   first, last, n, &adapter->rx_ring_dma);
+	}
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++)
 		seq_printf(s, "%06x=%08x\n", regs[i],
