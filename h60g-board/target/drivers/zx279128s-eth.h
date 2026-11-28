@@ -249,6 +249,18 @@
 #define ZX_BUF_SIZE		2048
 #define ZX_BUF_POOL_SIZE	(ZX_NUM_BUFFERS * ZX_BUF_SIZE)
 
+/*
+ * Transmit takes its buffers out of the traffic the receive path hands back
+ * to the BMU.  The software allocation handshake (BUF_ALLOC at 0x348014) is
+ * inert on this part: every request reads back zero and the id register
+ * never raises its valid bit, so the driver could never obtain a buffer that
+ * way and dropped every frame before it reached the ring.  The receive path
+ * gets one buffer index per frame and returns it with a single write, which
+ * works, so those indices are borrowed for a while instead and handed back
+ * when the frame has gone out.
+ */
+#define ZX_TX_BP_CACHE		32
+
 /* Free-index tables (written big-endian u16 per U-Boot convention) */
 #define ZX_TAB0_ENTRIES		ZX_NUM_BUFFERS
 #define ZX_TAB1_ENTRIES		512
@@ -379,6 +391,19 @@ struct zx_eth_adapter {
 	spinlock_t		tx_lock;
 	/* BMU free register and bmu_free_slots */
 	spinlock_t		bmu_free_lock;
+
+	/* Buffer indices borrowed from the receive free path for transmit */
+	u16			tx_bp_cache[ZX_TX_BP_CACHE];
+	u32			tx_bp_head;
+	u32			tx_bp_tail;
+	spinlock_t		tx_bp_lock;
+	u32			tx_bp_starved;
+	u32			tx_bp_recycled;
+	/* The buffer index used by each ring slot */
+	u16			tx_bp_slot[ZX_NUM_TX_DESC];
+	/* Range of buffer indices seen on receive, for the overlap check */
+	u16			rx_bp_min;
+	u16			rx_bp_max;
 
 	/* MAC counters of all ports, read before their 32 bits wrap */
 	struct mutex		mib_lock;
