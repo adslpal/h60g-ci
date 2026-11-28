@@ -854,6 +854,7 @@ static irqreturn_t zx_eth_isr(int irq, void *dev_id)
 {
 	struct zx_eth_adapter *adapter = dev_id;
 
+	adapter->irq_hits++;
 	if (!(readl(adapter->base + ZX_TM_INT_STATUS) & ZX_TM_INT_RX))
 		return IRQ_NONE;
 
@@ -890,6 +891,28 @@ static enum hrtimer_restart zx_eth_tx_timer(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+/*
+ * Bring-up fallback.  On this board the TM interrupt is raised (the status
+ * register says so) but it never shows up as pending in the GIC, so the ISR
+ * is never entered.  Without an ISR the TX completion is never reclaimed,
+ * the BMU runs out of buffers and every packet is dropped.  Polling NAPI
+ * from a timer keeps both directions alive, and costs one short poll per
+ * millisecond while a port is up.
+ */
+static enum hrtimer_restart zx_eth_poll_timer(struct hrtimer *timer)
+{
+	struct zx_eth_adapter *adapter =
+		container_of(timer, struct zx_eth_adapter, poll_timer);
+
+	if (adapter->open_count <= 0)
+		return HRTIMER_NORESTART;
+
+	adapter->poll_ticks++;
+	napi_schedule(&adapter->napi);
+	hrtimer_forward_now(timer, us_to_ktime(ZX_POLL_US));
+	return HRTIMER_RESTART;
+}
+
 /* ---- ndo_open / ndo_stop ------------------------------------------- */
 
 static int zx_eth_open(struct net_device *netdev)
@@ -900,6 +923,8 @@ static int zx_eth_open(struct net_device *netdev)
 	if (adapter->open_count == 0) {
 		napi_enable(&adapter->napi);
 		writel(~ZX_TM_INT_RX, adapter->base + ZX_TM_INT_MASK);
+		hrtimer_start(&adapter->poll_timer, us_to_ktime(ZX_POLL_US),
+			      HRTIMER_MODE_REL);
 	}
 	adapter->open_count++;
 
@@ -919,6 +944,7 @@ static int zx_eth_stop(struct net_device *netdev)
 
 	if (adapter->open_count == 0) {
 		writel(~0, adapter->base + ZX_TM_INT_MASK);
+		hrtimer_cancel(&adapter->poll_timer);
 		hrtimer_cancel(&adapter->tx_timer);
 		napi_disable(&adapter->napi);
 		/* a last poll may have unmasked it again */
@@ -1283,6 +1309,79 @@ static const struct file_operations zx_eth_reg_fops = {
 };
 
 /*
+ * The board DTS inherited its ethernet interrupt number from a different
+ * SoC, and on this board the TM interrupt is raised but never becomes
+ * pending in the GIC, which is why this driver currently polls.  The
+ * distributor is the only place that can settle the question: unmask the
+ * TM sources, generate traffic, and see which ISPENDR bit lights up.
+ *
+ *   cat irq_probe       scan the distributor for 200 ms
+ *
+ * Reading the file unmasks the TM interrupt for the duration of the scan
+ * and puts the mask back afterwards.
+ */
+#define ZX_GIC_DIST_BASE	0x00801000
+
+static void zx_gic_print_irqs(struct seq_file *s, const char *tag,
+			      const u32 *w)
+{
+	int i, b;
+
+	seq_printf(s, "%s:", tag);
+	for (i = 0; i < 4; i++)
+		for (b = 0; b < 32; b++)
+			if (w[i] & BIT(b))
+				seq_printf(s, " %d", i * 32 + b);
+	seq_putc(s, '\n');
+}
+
+static int zx_eth_irq_probe_show(struct seq_file *s, void *data)
+{
+	struct zx_eth_adapter *adapter = dev_get_drvdata(s->private);
+	void __iomem *gicd = adapter->gicd;
+	u32 en[4], acc[4] = { 0, 0, 0, 0 }, cur[4];
+	int i, j, loops, tm_seen = 0;
+
+	if (!gicd)
+		return -ENODEV;
+
+	seq_printf(s, "gicd=%08x CTLR=%08x TYPER=%08x IIDR=%08x\n",
+		   ZX_GIC_DIST_BASE, readl(gicd + 0x000), readl(gicd + 0x004),
+		   readl(gicd + 0x008));
+	for (i = 0; i < 4; i++) {
+		en[i] = readl(gicd + 0x100 + 4 * i);
+		seq_printf(s, "ISENABLER%d=%08x\n", i, en[i]);
+	}
+	zx_gic_print_irqs(s, "enabled", en);
+	seq_printf(s, "irq_hits=%u poll_ticks=%u\n", adapter->irq_hits,
+		   adapter->poll_ticks);
+
+	writel(0, adapter->base + ZX_TM_INT_MASK);
+	for (loops = 0; loops < 100000; loops++) {
+		if (readl(adapter->base + ZX_TM_INT_STATUS) & ZX_TM_INT_RX)
+			tm_seen++;
+		for (j = 0; j < 4; j++) {
+			cur[j] = readl(gicd + 0x200 + 4 * j);
+			acc[j] |= cur[j];
+		}
+		if (acc[0] | acc[1] | acc[2] | acc[3])
+			break;
+		udelay(2);
+	}
+	writel(~ZX_TM_INT_RX, adapter->base + ZX_TM_INT_MASK);
+
+	seq_printf(s, "tm_rx_pending_seen=%d loops=%d\n", tm_seen, loops);
+	zx_gic_print_irqs(s, "pending", acc);
+
+	/* ITARGETSR of SPI 32..127: a zero target means "no CPU" */
+	for (i = 8; i < 32; i++)
+		seq_printf(s, "ITARGETSR[%d..%d]=%08x\n", i * 4, i * 4 + 3,
+			   readl(gicd + 0x800 + 4 * i));
+
+	return 0;
+}
+
+/*
  * The driver cannot be unbound (suppress_bind_attrs) and has no remove
  * function, so the directory stays until reboot.
  */
@@ -1293,6 +1392,10 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_devm_seqfile(adapter->dev, "dma_state", dir,
 				    zx_eth_dma_state_show);
 	debugfs_create_file("reg", 0600, dir, adapter, &zx_eth_reg_fops);
+	adapter->gicd = devm_ioremap(adapter->dev, ZX_GIC_DIST_BASE, 0x1000);
+	if (adapter->gicd)
+		debugfs_create_devm_seqfile(adapter->dev, "irq_probe", dir,
+					    zx_eth_irq_probe_show);
 }
 
 static int zx_eth_probe(struct platform_device *pdev)
@@ -1479,6 +1582,8 @@ static int zx_eth_probe(struct platform_device *pdev)
 	/* One NAPI context serves all ports */
 	netif_napi_add(adapter->ports[i], &adapter->napi, zx_eth_poll);
 	hrtimer_setup(&adapter->tx_timer, zx_eth_tx_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	hrtimer_setup(&adapter->poll_timer, zx_eth_poll_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 	/* zx_hw_init() masked the interrupt, a port's open enables it */
