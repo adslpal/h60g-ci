@@ -508,6 +508,13 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	writel(0x08000800, base + ZX_TM_TAB_LIMIT);
 	writel((u32)adapter->buf_pool_dma, base + ZX_TM_BUF_START);
 	writel((u32)adapter->buf_pool_dma + ZX_BUF_POOL_SIZE, base + ZX_TM_BUF_END);
+	/* This is the pair that matters, see ZX_TM_BUF_POOL: the engine builds
+	 * every buffer address from 0xc8, and a stale value inherited from the
+	 * boot loader is what made every received frame read back as garbage.
+	 */
+	writel((u32)adapter->buf_pool_dma, base + ZX_TM_BUF_POOL);
+	writel((u32)adapter->buf_pool_dma + ZX_BUF_POOL_SIZE,
+	       base + ZX_TM_BUF_POOL_END);
 	writel((u32)adapter->rx_ring_dma, base + ZX_TM_BUF_F0);
 	writel(16, base + ZX_TM_CONFIG_START);
 
@@ -1309,7 +1316,8 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	struct zx_eth_adapter *adapter = dev_get_drvdata(s->private);
 	static const u32 regs[] = {
 		ZX_TM_TAB0_ADDR, ZX_TM_TAB1_ADDR, ZX_TM_BUF_F0,
-		ZX_TM_BUF_START, ZX_TM_BUF_END, ZX_BMU_CTRL,
+		ZX_TM_BUF_START, ZX_TM_BUF_END,
+		ZX_TM_BUF_POOL, ZX_TM_BUF_POOL_END, ZX_BMU_CTRL,
 		ZX_BMU_FREE_STATUS,
 		ZX_DMA_CTRL, ZX_DMA_RING_CFG,
 		ZX_DMA_TX_RING_BASE, ZX_DMA_TX_RING,
