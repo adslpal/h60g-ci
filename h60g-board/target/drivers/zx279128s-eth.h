@@ -149,15 +149,19 @@
  */
 #define ZX_DMA_TX_RING_BASE	(ZX_DMA_BASE + 0x50)
 #define ZX_DMA_TX_RING		(ZX_DMA_BASE + 0x60)	/* second ring, same layout */
-#define ZX_DMA_TX_START		(ZX_DMA_BASE + 0x64)
 /*
- * {head:16, tail:16} free running counters.  The boot loader leaves both at
- * the number of frames it has sent, which makes tail the more likely way to
- * tell the engine that a descriptor is ready.  The driver only ever poked
- * 0x64, and the engine never consumed a single entry, so tx_mode bit 2
- * pushes tail as well.
+ * The transmit doorbell: write the number of descriptors just queued and the
+ * engine walks that many slots, starting at the slot its position counter
+ * points to.  Measured in the boot loader (rev54): the register reads back
+ * what was last written, the engine itself never touches it, and a write of
+ * 9 with a ring position of 8 moved the position to exactly 17.  The boot
+ * loader writes 1 once per frame.
+ *
+ * The driver used to poke 0x64 instead, which nothing on this part reacts
+ * to; that alone kept every frame in the ring.
  */
-#define ZX_DMA_TX_TAIL		(ZX_DMA_BASE + 0x5c)
+#define ZX_DMA_TX_KICK		(ZX_DMA_BASE + 0x54)
+#define ZX_DMA_TX_START		(ZX_DMA_BASE + 0x64)	/* legacy, no effect */
 /*
  * Frames sent, cleared by the read.  0x68 looks like the vendor's completion
  * count and is what the ported driver used, but it never moves on this part:
@@ -166,11 +170,11 @@
  */
 #define ZX_DMA_TX_DONE		(ZX_DMA_BASE + 0x58)
 /*
- * Free running frame counter that the engine uses as its ring position: it
- * only ever looks at the slot this counter points to and stops on the first
- * descriptor without the 0x80 bit.  Read only - a global reset and a
- * RING_CFG off/on cycle both leave it untouched, so whatever the boot loader
- * sent stays in it across the hand over.
+ * The engine's ring position: {done:16, other:16}.  Low half counts frames
+ * taken from the ring (it moved 8 -> 17 -> 18 for kicks of 9 and 1), high
+ * half is a second counter that does not track the doorbell.  Initialised by
+ * the boot loader and never reset by the driver, so the ring position is
+ * already wherever its TFTP traffic left it - the driver has to adopt it.
  */
 #define ZX_DMA_TX_POS		(ZX_DMA_BASE + 0x5c)
 #define ZX_DMA_RX_QUEUE_CNT(q)	(ZX_DMA_BASE + 0x100 + ((q) * 4))
