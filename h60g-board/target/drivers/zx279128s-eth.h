@@ -85,6 +85,20 @@
 #define ZX_TM_BUF_F0		(ZX_TM_BASE + 0xf0)
 #define ZX_TM_BUF_START		(ZX_TM_BASE + 0xf4)
 #define ZX_TM_BUF_END		(ZX_TM_BASE + 0xf8)
+/*
+ * The window the engine actually uses to turn a buffer index into an address:
+ *
+ *	phys = ZX_TM_BUF_POOL + bp * ZX_BUF_SIZE + 16
+ *
+ * BUF_START/BUF_END above are not consulted on this part: with the boot
+ * loader running, BUF_START held 0x41ec0000 while every frame landed at
+ * 0x41000000 + bp * 2048 + 16, i.e. inside ZX_TM_BUF_POOL.  Pointing
+ * BUF_POOL somewhere else moved the frames with it, so this is the register
+ * the driver has to fill in.  The boot loader runs a 2048 buffer pool here
+ * (4 MiB, the value BMU reports as free), matching one 2 KiB slot each.
+ */
+#define ZX_TM_BUF_POOL		(ZX_TM_BASE + 0xc8)
+#define ZX_TM_BUF_POOL_END	(ZX_TM_BASE + 0xcc)
 #define ZX_TM_TAB_LIMIT		(ZX_TM_BASE + 0xfc)
 #define ZX_TM_INT_STATUS	(ZX_TM_BASE + 0x100)
 #define ZX_TM_INT_MASK		(ZX_TM_BASE + 0x104)	/* 1: masked */
