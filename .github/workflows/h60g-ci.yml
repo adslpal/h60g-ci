@@ -22,6 +22,14 @@ env:
   E2631_TREE: ${{ github.workspace }}/../openwrt
   E2631_OUT: ${{ github.workspace }}/../out
   KIT_DIR: ${{ github.workspace }}/../kit
+  # ---- ccache ----
+  # The cross toolchain is rebuilt from scratch on every run, so its gcc binary
+  # always has a fresh mtime.  ccache's default check is "mtime", which would
+  # therefore miss 100% of the time: hash the compiler binary content instead.
+  CCACHE_COMPILERCHECK: content
+  # OpenWrt exports CCACHE_NOCOMPRESS=true, so entries are stored raw: cap the
+  # size hard to stay inside the GitHub cache quota / runner disk.
+  CCACHE_MAXSIZE: 3G
 
 jobs:
   build:
@@ -36,7 +44,18 @@ jobs:
           sudo apt-get install -y build-essential clang flex bison g++ gawk \
             gcc-multilib gettext git libncurses-dev libssl-dev python3 \
             python3-setuptools rsync swig unzip zlib1g-dev file wget curl \
-            busybox libelf-dev xsltproc
+            busybox libelf-dev xsltproc ccache
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          # A cache entry is immutable, so key on the run id and let
+          # restore-keys pick the newest previous entry: every run restores the
+          # last cache and saves an updated one.  Old entries are evicted LRU.
+          key: ccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
 
       - name: Clone the E2631 kit
         run: |
@@ -69,7 +88,21 @@ jobs:
             echo 'CONFIG_TARGET_DEVICE_sanechips_generic_DEVICE_zte_h60g=y' >> "$CFG"
           grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' "$CFG" || \
             echo 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' >> "$CFG"
+          # ---- enable ccache (OpenWrt builds its own host ccache) ----
+          # rules.mk wraps TARGET_CC/HOSTCC with "ccache" and honours
+          # CONFIG_CCACHE_DIR, so point it at the directory we cache/restore.
+          sed -i '/^CONFIG_CCACHE/d' "$CFG"
+          {
+            echo 'CONFIG_CCACHE=y'
+            echo "CONFIG_CCACHE_DIR=\"$GITHUB_WORKSPACE/.ccache\""
+          } >> "$CFG"
+          mkdir -p "$GITHUB_WORKSPACE/.ccache"
           ( cd "$E2631_TREE" && make defconfig )
+          if grep -q '^CONFIG_CCACHE=y' "$CFG"; then
+            echo "ccache: enabled, dir=$(grep '^CONFIG_CCACHE_DIR=' "$CFG" || echo '<default>')"
+          else
+            echo "ccache: NOT enabled (this base tree has no CCACHE symbol?) - building uncached"
+          fi
           echo "---- driver overlay check ----"
           grep -c 'zx_eth_reg_fops' "$E2631_TREE/target/linux/sanechips/files/drivers/net/ethernet/zte/zx279128s-main.c" || true
 
@@ -79,6 +112,28 @@ jobs:
         run: |
           set -o pipefail
           ( cd "$E2631_TREE" && make -j"$(nproc)" world V=s ) 2>&1 | tee world.log
+
+      - name: ccache stats
+        if: always()
+        run: |
+          CC=""
+          for c in "$E2631_TREE/staging_dir/host/bin/ccache" "$(command -v ccache)"; do
+            [ -x "$c" ] && { CC="$c"; break; }
+          done
+          if [ -n "$CC" ]; then
+            echo "using $CC"; "$CC" -s || true
+            du -sh "$GITHUB_WORKSPACE/.ccache" 2>/dev/null || true
+          else
+            echo "no ccache binary found"
+          fi
+
+      - name: Save ccache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ github.run_id }}
 
       - name: Collect images
         run: |
