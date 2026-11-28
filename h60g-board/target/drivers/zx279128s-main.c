@@ -675,12 +675,15 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	 *      port's own egress queue
 	 *   2  the same, on the boot loader's fixed queue
 	 *   3  the receive layout, mirrored
+	 *
+	 * Bit 2 (values 4..7) keeps the chosen layout and additionally pushes
+	 * the {head,tail} counters at 0x5c.
 	 */
-	switch (adapter->tx_mode) {
+	switch (adapter->tx_mode & 3) {
 	case 1:
 	case 2:
 		desc[0] = cpu_to_le32(0x80 |
-				      ((adapter->tx_mode == 2 ? 32 :
+				      (((adapter->tx_mode & 3) == 2 ? 32 :
 					ZX_PORT_TX_QUEUE(priv->port)) << 20));
 		desc[1] = cpu_to_le32(0x10000);
 		desc[2] = cpu_to_le32(0x80000000 | (len & 0x7ff));
@@ -706,9 +709,21 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	dma_wmb();
+	adapter->tx_cur_idx++;
+	if (adapter->tx_mode & 4) {
+		/*
+		 * Same descriptor, but announce it the way a ring with free
+		 * running counters expects: head stays whatever the engine
+		 * reports, tail follows the frame we just queued.
+		 */
+		u32 v = readl(base + ZX_DMA_TX_TAIL);
+		u32 head = v & 0xffff;
+		u32 tail = adapter->tx_cur_idx & 0xffff;
+
+		writel((tail << 16) | head, base + ZX_DMA_TX_TAIL);
+	}
 	writel(1, base + ZX_DMA_TX_START);
 
-	adapter->tx_cur_idx++;
 	adapter->tx_pending++;
 	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT) {
 		int p;
@@ -1369,7 +1384,7 @@ static ssize_t zx_eth_txmode_write(struct file *f, const char __user *ubuf,
 	if (copy_from_user(buf, ubuf, len))
 		return -EFAULT;
 	buf[len] = '\0';
-	if (kstrtouint(buf, 0, &mode) || mode > 3)
+	if (kstrtouint(buf, 0, &mode) || mode > 7)
 		return -EINVAL;
 	adapter->tx_mode = mode;
 	return len;
