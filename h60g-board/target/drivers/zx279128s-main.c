@@ -778,6 +778,15 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 
 /* ---- TX path ------------------------------------------------------- */
 
+/*
+ * Switch tag replayed in front of every transmitted frame (see txhdr in
+ * the debug section far below).  Defined here because the transmit path
+ * needs it; the debugfs knobs come later.
+ */
+static u32 zx_tx_hdr[4];
+static bool zx_tx_hdr_arm;
+static int zx_bufdump_bp = -1;
+
 static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 {
 	struct zx_eth_priv *priv = netdev_priv(netdev);
@@ -1974,10 +1983,6 @@ static const struct file_operations zx_eth_txmode_fops = {
  *   echo "<bp>" > bufdump        pick a buffer
  *   cat bufdump                  show its 16 header bytes and the frame
  */
-static u32 zx_tx_hdr[4];
-static bool zx_tx_hdr_arm;
-static int zx_bufdump_bp = -1;
-
 static ssize_t zx_eth_txhdr_read(struct file *f, char __user *ubuf,
 				 size_t len, loff_t *off)
 {
@@ -2001,9 +2006,9 @@ static ssize_t zx_eth_txhdr_write(struct file *f, const char __user *ubuf,
 		return -EFAULT;
 	buf[len] = '\0';
 
-	if (!strncmp(buf, "on", 2)) {
+	if (buf[0] == 'o' && buf[1] == 'n') {
 		zx_tx_hdr_arm = true;
-	} else if (!strncmp(buf, "off", 3)) {
+	} else if (buf[0] == 'o' && buf[1] == 'f' && buf[2] == 'f') {
 		zx_tx_hdr_arm = false;
 	} else if (sscanf(buf, "w%u %x", &idx, &val) == 2 && idx < 4) {
 		zx_tx_hdr[idx] = val;
