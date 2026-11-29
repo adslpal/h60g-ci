@@ -862,6 +862,30 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 		u32 avail = readl(adapter->base + ZX_DMA_RX_QUEUE_CNT(q)) & 0xffff;
 		u32 rel[2] = { 0, 0 };
 
+		/*
+		 * The per-queue descriptor counter reads zero even while the
+		 * engine is delivering - the boot loader polls its ring
+		 * directly for that reason.  So when the counter says nothing
+		 * is pending, look at the slot the read pointer is on: if it
+		 * holds a descriptor with a sane buffer index and length, the
+		 * frame is there and has to be picked up.
+		 */
+		if (!avail) {
+			__le32 *probe = adapter->rx_ring +
+					q * ZX_RX_QUEUE_STRIDE +
+					(adapter->rx_cur_idx[q] % ZX_NUM_RX_DESC) *
+					ZX_DESC_SIZE;
+			u8 *pb = (u8 *)probe;
+			u16 pbp = (u16)(pb[8] | (((u16)pb[9] & 0x0f) << 8));
+			u16 plen = (le32_to_cpu(probe[3]) >> 2) & 0x3fff;
+
+			dma_rmb();
+			if ((probe[0] | probe[1] | probe[2] | probe[3]) &&
+			    pbp < ZX_NUM_BUFFERS &&
+			    plen >= ETH_HLEN && plen <= 1536)
+				avail = 1;
+		}
+
 		while (avail && work_done < budget) {
 			u32 idx = adapter->rx_cur_idx[q] % ZX_NUM_RX_DESC;
 			__le32 *desc = adapter->rx_ring + q * ZX_RX_QUEUE_STRIDE +
@@ -873,16 +897,15 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 
 			dma_rmb();
 			/*
-			 * The buffer pointer is twelve bits wide because the pool
-			 * holds 4096 slots: byte 7 keeps bits 6:0 shifted left by
-			 * one, byte 8 keeps bits 11:7 in its low five bits.  Byte
-			 * 8 bit 5 is a flag, NOT bit 12 of the index.  Shifting
-			 * all eight bits of byte 8 in turned a buffer index of 16
-			 * into 4112, which is past the end of the pool, so every
-			 * frame the engine delivered was dropped as invalid.
+			 * Buffer index: bytes 8/9 little endian, low twelve bits.
+			 * Verified against the boot loader's own decoder on three
+			 * independent descriptors (bp 68/1/2 with the matching
+			 * frames found at pool + bp * 2048 + 16).  The earlier
+			 * b7>>1 | (b8&0x1f)<<7 guess was off by one byte and
+			 * produced indices past the end of the pool.
 			 */
-			bp = (u16)((((u8 *)desc)[7] >> 1) |
-				   (((u16)((u8 *)desc)[8] & 0x1f) << 7)) & 0xfff;
+			bp = (u16)(((u8 *)desc)[8] |
+				   (((u16)((u8 *)desc)[9] & 0x0f) << 8));
 			len = (le32_to_cpu(desc[3]) >> 2) & 0x3fff;
 			port = (((u8 *)desc)[6] >> 3) ? ((((u8 *)desc)[6] >> 3) - 1) : 0;
 			if (bp < ZX_NUM_BUFFERS) {
@@ -930,9 +953,9 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 					d2 = adapter->rx_ring + q * ZX_RX_QUEUE_STRIDE +
 					     idx2 * ZX_DESC_SIZE;
 					dma_rmb();
-					bp2 = (u16)((((u8 *)d2)[7] >> 1) |
-						    (((u16)((u8 *)d2)[8] & 0x1f)
-						     << 7)) & 0xfff;
+					bp2 = (u16)(((u8 *)d2)[8] |
+						    (((u16)((u8 *)d2)[9] & 0x0f)
+						     << 8));
 					len2 = (le32_to_cpu(d2[3]) >> 2) & 0x3fff;
 					if (bp2 < ZX_NUM_BUFFERS &&
 					    len2 >= ETH_HLEN && len2 <= 1536) {
@@ -1454,8 +1477,8 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 
 					if (!(e[0] | e[1] | e[2] | e[3]))
 						continue;
-					bp3 = (u16)((by[7] >> 1) |
-						    (((u16)by[8] & 0x1f) << 7)) & 0xfff;
+					bp3 = (u16)(by[8] |
+						    (((u16)by[9] & 0x0f) << 8));
 					len3 = (le32_to_cpu(e[3]) >> 2) & 0x3fff;
 					seq_printf(s, "rxd@%d bp=%u len=%u ok=%d\n",
 						   q * ZX_NUM_RX_DESC + k, bp3, len3,
@@ -1463,6 +1486,73 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 						   len3 >= ETH_HLEN && len3 <= 1536);
 					shown++;
 				}
+		}
+	}
+
+	/*
+	 * The same ring seen through an uncached ioremap().  On MIPS
+	 * dma_alloc_coherent() can hand back KSEG0 (cached) memory, in which
+	 * case the CPU keeps reading its own stale lines while the engine
+	 * writes straight to DRAM: the ring looks empty although the engine
+	 * filled it.  Comparing both views tells the two cases apart.
+	 */
+	{
+		const u32 span = 0x1000;
+		void __iomem *u = ioremap((phys_addr_t)adapter->rx_ring_dma, span);
+		__le32 *d = (__le32 *)adapter->rx_ring;
+		unsigned long pa = (unsigned long)adapter->rx_ring;
+		const char *seg = ((pa >> 29) == 5) ? "KSEG1-uncached"
+				: (((pa >> 29) == 4) ? "KSEG0-cached" : "other");
+
+		seq_printf(s, "rxring virt=%px dma=%pad seg=%s\n",
+			   adapter->rx_ring, &adapter->rx_ring_dma, seg);
+		if (!u) {
+			seq_puts(s, "rxring ioremap failed\n");
+		} else {
+			int k, nu = 0, nu_cpu = 0, shown = 0;
+
+			for (k = 0; k < span / ZX_DESC_SIZE; k++) {
+				u32 w0 = readl(u + k * ZX_DESC_SIZE);
+				u32 w1 = readl(u + k * ZX_DESC_SIZE + 4);
+				u32 w2 = readl(u + k * ZX_DESC_SIZE + 8);
+				u32 w3 = readl(u + k * ZX_DESC_SIZE + 12);
+				u32 c0 = le32_to_cpu(d[k * 4]);
+				u32 c1 = le32_to_cpu(d[k * 4 + 1]);
+				u32 c2 = le32_to_cpu(d[k * 4 + 2]);
+				u32 c3 = le32_to_cpu(d[k * 4 + 3]);
+
+				if (w0 | w1 | w2 | w3)
+					nu++;
+				if (c0 | c1 | c2 | c3)
+					nu_cpu++;
+				if ((w0 | w1 | w2 | w3) && shown < 6) {
+					seq_printf(s, "udesc%d unc=%08x %08x %08x %08x cpu=%08x %08x %08x %08x\n",
+						   k, w0, w1, w2, w3, c0, c1, c2, c3);
+					shown++;
+				}
+			}
+			seq_printf(s, "rxring uncached_n=%d cpu_n=%d\n", nu, nu_cpu);
+			iounmap(u);
+
+			/*
+			 * Second opinion: the address the boot loader parks its
+			 * ring at.  If the engine were still writing there the
+			 * descriptors would show up here, which would mean the
+			 * address never took effect after all.
+			 */
+			u = ioremap((phys_addr_t)0x41a00000, span);
+			if (u) {
+				int nd = 0;
+
+				for (k = 0; k < span / ZX_DESC_SIZE; k++)
+					if (readl(u + k * ZX_DESC_SIZE) |
+					    readl(u + k * ZX_DESC_SIZE + 4) |
+					    readl(u + k * ZX_DESC_SIZE + 8) |
+					    readl(u + k * ZX_DESC_SIZE + 12))
+						nd++;
+				seq_printf(s, "ubootring@41a00000 n=%d\n", nd);
+				iounmap(u);
+			}
 		}
 	}
 
