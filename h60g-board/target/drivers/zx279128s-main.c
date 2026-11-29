@@ -1474,6 +1474,53 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 			   le32_to_cpu(d[0]), le32_to_cpu(d[1]),
 			   le32_to_cpu(d[2]), le32_to_cpu(d[3]));
 	}
+	/*
+	 * The TM side of the transmit queue: what the hardware has as the
+	 * budget for it, what it currently has counted in it, and where the
+	 * buffer window points.  A limit of zero here means the TM has no
+	 * buffers to put the frame in and must drop it.
+	 */
+	{
+		u32 lim = 0, use = 0;
+
+		zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE, ZX_TX_QUEUE_BOOT, &lim);
+		zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE_USE, ZX_TX_QUEUE_BOOT, &use);
+		seq_printf(s, "tmq%u=limit:%08x use:%08x pool:%08x-end:%08x\n",
+			   ZX_TX_QUEUE_BOOT, lim, use,
+			   readl(adapter->base + ZX_TM_BUF_POOL),
+			   readl(adapter->base + ZX_TM_BUF_POOL_END));
+	}
+	/*
+	 * The engine turns a buffer index into an address with
+	 *
+	 *	phys = TM_BUF_POOL + bp * ZX_BUF_SIZE + 16
+	 *
+	 * so dump the raw contents of that very location for every slot the
+	 * transmit path used.  This is the only way to tell "the frame is
+	 * there and the TM drops it" apart from "the frame was never written
+	 * where the engine looks".  A correct frame starts with the
+	 * destination MAC; an IPv4 one has 0800 at byte 12.
+	 */
+	for (i = 0; i < 8; i++) {
+		u32 slot = (adapter->tx_cur_idx - 8 + i) & (ZX_NUM_TX_DESC - 1);
+		__le32 *d = (__le32 *)adapter->tx_ring +
+			    slot * (ZX_DESC_SIZE / sizeof(__le32));
+		u32 d1 = le32_to_cpu(d[1]);
+		u32 d2 = le32_to_cpu(d[2]);
+		u32 bp = ((d1 >> 25) & 0x7f) | ((d2 & 0x1ff) << 7);
+		__le32 *b;
+		int k;
+
+		if (bp >= ZX_NUM_BUFFERS) {
+			seq_printf(s, "txb%d=bp%u out-of-range\n", slot, bp);
+			continue;
+		}
+		b = (__le32 *)((u8 *)adapter->buffer_pool + bp * ZX_BUF_SIZE);
+		seq_printf(s, "txb%d=bp%u", slot, bp);
+		for (k = 0; k < 16; k++)
+			seq_printf(s, " %08x", le32_to_cpu(b[k]));
+		seq_printf(s, "\n");
+	}
 	for (i = 0; i < 4; i++) {
 		__le32 *d = (__le32 *)adapter->rx_ring +
 			    i * (ZX_DESC_SIZE / sizeof(__le32));
