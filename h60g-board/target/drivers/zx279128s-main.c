@@ -1480,6 +1480,99 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 }
 
 /*
+ * RX descriptor forensics.  Read-only, never touches the data path.
+ *
+ * The engine writes something into our ring, but which bytes carry the
+ * buffer index is still unproven: the samples seen so far are identical
+ * in d0/d1/byte8 and only differ in the length field, so three candidate
+ * decodings all stay plausible.  This file prints, for the first few
+ * non-zero slots, the first 16 bytes found at every candidate buffer, so
+ * one read decides the layout.  It also scans the pool by content for
+ * ethertype-marked frames: the offset that shows up there *is* the
+ * buffer the engine actually filled, independent of any register theory.
+ */
+static int zx_eth_rxdig_show(struct seq_file *s, void *data)
+{
+	struct zx_eth_adapter *adapter = dev_get_drvdata(s->private);
+	__le32 *ring = adapter->rx_ring;
+	u8 *pool = adapter->buffer_pool;
+	int q, k, shown = 0;
+	int hits = 0;
+	u32 off;
+
+	rtnl_lock();
+	seq_printf(s, "pool=%pad ring=%pad bufsz=%u\n",
+		   &adapter->buf_pool_dma, &adapter->rx_ring_dma, ZX_BUF_SIZE);
+	if (!ring || !pool) {
+		seq_puts(s, "ring or pool not allocated\n");
+		rtnl_unlock();
+		return 0;
+	}
+
+	for (q = 0; q < ZX_RX_QUEUES && shown < 3; q++)
+		for (k = 0; k < ZX_NUM_RX_DESC && shown < 3; k++) {
+			__le32 *e = ring + (q * ZX_NUM_RX_DESC + k) *
+				    (ZX_DESC_SIZE / sizeof(__le32));
+			u8 *by = (u8 *)e;
+			u32 d0 = le32_to_cpu(e[0]), d1 = le32_to_cpu(e[1]);
+			u32 d2 = le32_to_cpu(e[2]), d3 = le32_to_cpu(e[3]);
+			u16 cand[3];
+			int c, o;
+
+			if (!(d0 | d1 | d2 | d3))
+				continue;
+			cand[0] = (u16)(((by[7] >> 1) |
+					(((u16)by[8] & 0x1f) << 7)) & 0xfff);
+			cand[1] = (u16)(d0 & 0xfff);
+			cand[2] = (u16)((d1 & 0xfffff) / ZX_BUF_SIZE);
+			seq_printf(s, "slot=%d raw=%08x %08x %08x %08x len=%u\n",
+				   q * ZX_NUM_RX_DESC + k, d0, d1, d2, d3,
+				   (d3 >> 2) & 0x3fff);
+			seq_printf(s, "  cand b7b8=%u d0lo=%u d1f=%u\n",
+				   cand[0], cand[1], cand[2]);
+			for (c = 0; c < 3; c++) {
+				if (cand[c] >= ZX_NUM_BUFFERS) {
+					seq_printf(s, "  c%d=%u out-of-range\n",
+						   c, cand[c]);
+					continue;
+				}
+				for (o = 0; o <= 16; o += 16) {
+					u8 *p = pool + (u32)cand[c] * ZX_BUF_SIZE + o;
+					char hex[33];
+					int i;
+
+					for (i = 0; i < 16; i++)
+						snprintf(hex + i * 2, 3, "%02x",
+							 p[i]);
+					seq_printf(s, "  c%d+%d %s\n", c, o, hex);
+				}
+			}
+			shown++;
+		}
+
+	if (!shown)
+		seq_puts(s, "ring is all-zero\n");
+
+	for (off = 0; off + 32 <= ZX_BUF_POOL_SIZE && hits < 4; off += 16) {
+		u8 *p = pool + off;
+
+		if (p[12] != 0x08 || (p[13] != 0x00 && p[13] != 0x06))
+			continue;
+		seq_printf(s, "poolhit off=%u bp=%u type=%02x%02x "
+			   "dst=%02x%02x%02x%02x%02x%02x src=%02x%02x%02x%02x%02x%02x\n",
+			   off, off / ZX_BUF_SIZE, p[12], p[13],
+			   p[0], p[1], p[2], p[3], p[4], p[5],
+			   p[6], p[7], p[8], p[9], p[10], p[11]);
+		hits++;
+	}
+	if (!hits)
+		seq_puts(s, "no ethertype frame found in pool\n");
+	rtnl_unlock();
+
+	return 0;
+}
+
+/*
  * Register poke/peek.  Bring-up aid: there is no /dev/mem on this target, so
  * this is the only way to find out which register the DMA engine is missing.
  *
@@ -1666,6 +1759,8 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_devm_seqfile(adapter->dev, "dma_state", dir,
 				    zx_eth_dma_state_show);
 	debugfs_create_file("reg", 0600, dir, adapter, &zx_eth_reg_fops);
+	debugfs_create_devm_seqfile(adapter->dev, "rxdig", dir,
+				    zx_eth_rxdig_show);
 	debugfs_create_file("tx_mode", 0600, dir, adapter, &zx_eth_txmode_fops);
 	adapter->gicd = devm_ioremap(adapter->dev, ZX_GIC_DIST_BASE, 0x1000);
 	if (adapter->gicd)
