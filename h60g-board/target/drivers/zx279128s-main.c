@@ -872,14 +872,14 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 {
 	int work_done = 0, q;
 
-	/* 先把硬件写进 DRAM 的描述符从 cache 里踢掉，否则读到的是旧行 */
-	dma_sync_single_for_cpu(adapter->dev, adapter->rx_ring_dma,
-				ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE,
-				DMA_FROM_DEVICE);
-
 	for (q = ZX_RX_QUEUES - 1; q >= 0 && work_done < budget; q--) {
 		u32 avail = readl(adapter->base + ZX_DMA_RX_QUEUE_CNT(q)) & 0xffff;
 		u32 rel[2] = { 0, 0 };
+
+		/* 只失效本队列 16KB，别在 1ms 定时器里刷整个 128KB 环 */
+		dma_sync_single_for_cpu(adapter->dev,
+				adapter->rx_ring_dma + q * ZX_RX_QUEUE_STRIDE,
+				ZX_RX_QUEUE_STRIDE, DMA_FROM_DEVICE);
 
 		/*
 		 * The per-queue descriptor counter reads zero even while the
@@ -1051,17 +1051,17 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 			if (zx_bmu_free_bp(adapter, bp))
 				adapter->bmu_free_fail++;
 		}
-		if (rel[0] || rel[1])
+		if (rel[0] || rel[1]) {
 			dma_wmb();
+			dma_sync_single_for_device(adapter->dev,
+				adapter->rx_ring_dma + q * ZX_RX_QUEUE_STRIDE,
+				ZX_RX_QUEUE_STRIDE, DMA_FROM_DEVICE);
+		}
 		if (rel[0] && zx_rx_release(adapter, q, 0, rel[0]))
 			adapter->rx_rel_fail++;
 		if (rel[1] && zx_rx_release(adapter, q, 1, rel[1]))
 			adapter->rx_rel_fail++;
 	}
-	/* 把本轮清过的描述符刷回 DRAM，引擎才看得见 */
-	dma_sync_single_for_device(adapter->dev, adapter->rx_ring_dma,
-				   ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE,
-				   DMA_FROM_DEVICE);
 	return work_done;
 }
 
@@ -1093,8 +1093,14 @@ static int zx_eth_poll(struct napi_struct *napi, int budget)
 	spin_unlock_bh(&adapter->tx_lock);
 	work_done = budget ? zx_eth_rx(adapter, budget) : 0;
 
-	if (work_done < budget && napi_complete_done(napi, work_done))
-		writel(~ZX_TM_INT_RX, adapter->base + ZX_TM_INT_MASK);
+	/*
+	 * TM_INT_STATUS 的 RX 位是电平式的、而且没人清它：这里一解开
+	 * (mask=~ZX_TM_INT_RX) 就会立刻再进 ISR，ISR 又屏蔽、poll 又解开，
+	 * 1ms 定时器把这个过程变成 IRQ 活锁，整机硬挂死。
+	 * 所以中断全程保持屏蔽，收包完全由 zx_eth_poll_timer() 驱动。
+	 */
+	if (work_done < budget)
+		napi_complete_done(napi, work_done);
 
 	return work_done;
 }
@@ -1139,9 +1145,11 @@ static int zx_eth_open(struct net_device *netdev)
 
 	if (adapter->open_count == 0) {
 		napi_enable(&adapter->napi);
-		writel(~ZX_TM_INT_RX, adapter->base + ZX_TM_INT_MASK);
+		/* 1: masked —— 保持全屏蔽，见 zx_eth_poll() 中的活锁说明 */
+		writel(~0, adapter->base + ZX_TM_INT_MASK);
 		hrtimer_start(&adapter->poll_timer, us_to_ktime(ZX_POLL_US),
 			      HRTIMER_MODE_REL);
+		pr_info("zx_eth: open: poll timer started, IRQ kept masked\n");
 	}
 	adapter->open_count++;
 
@@ -1857,7 +1865,7 @@ static int zx_eth_irq_probe_show(struct seq_file *s, void *data)
 			break;
 		udelay(2);
 	}
-	writel(~ZX_TM_INT_RX, adapter->base + ZX_TM_INT_MASK);
+	writel(~0, adapter->base + ZX_TM_INT_MASK);
 
 	seq_printf(s, "tm_rx_pending_seen=%d loops=%d\n", tm_seen, loops);
 	zx_gic_print_irqs(s, "pending", acc);
