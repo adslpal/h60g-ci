@@ -266,6 +266,79 @@ static void zx_mac_link_down(struct phylink_config *config, unsigned int mode,
 	zx_sw_port_down(priv->adapter, priv->port);
 }
 
+/*
+ * Copper TX DAC drive.
+ *
+ * This SoC's internal gigabit PHY (ID 0x84b95031, OUI 0x212E54) links and
+ * receives with its vendor default, but does not drive the line: the MAC and
+ * the switch count nothing on transmit and the link partner sees no frame.
+ * The vendor platform module enables the full ("force") TX DAC pattern from
+ * gephy_tx_dac_drv_force_enable(), and arms the PHY's LDO first
+ * (gephy_ldo_init()). Without the DAC pattern the port is receive-only.
+ *
+ * The extended registers are reached through the 0x10/0x11 address/data
+ * pair, which is not a page select, so nothing has to be restored. A PHY
+ * reset or resume clears them, so the sequence is replayed on every link up.
+ * Arming the LDO again power-cycles the analog domain and the switch sees a
+ * link bounce, so it is only armed when 0xb640 does not already read 0x001f.
+ */
+static const struct {
+	u16 reg;
+	u16 val;
+} zx_phy_tx_dac[] = {
+	{ 0xb676, 0x0003 }, { 0xb677, 0x0003 },
+	{ 0xb667, 0x0003 }, { 0xb668, 0x0003 },
+	{ 0xb6c2, 0x0003 }, { 0xb6c1, 0x0003 },
+	{ 0xb678, 0x000f }, { 0xb669, 0x0000 },
+};
+
+#define ZX_PHY_EXT_ADDR	0x10
+#define ZX_PHY_EXT_DATA	0x11
+#define ZX_PHY_LDO_CTRL	0x17
+#define ZX_PHY_LDO_CTRL_VAL	0x2448
+#define ZX_PHY_EXT_LDO	0xb640
+#define ZX_PHY_EXT_LDO_ON	0x001f
+
+static int zx_phy_ext_write(struct phy_device *phy, u16 reg, u16 val)
+{
+	int ret = __phy_write(phy, ZX_PHY_EXT_ADDR, reg);
+
+	if (ret < 0)
+		return ret;
+	return __phy_write(phy, ZX_PHY_EXT_DATA, val);
+}
+
+static void zx_phy_tx_dac_fixup(struct phy_device *phy)
+{
+	int ldo, dac0, i;
+
+	phy_lock_mdio_bus(phy);
+
+	if (__phy_write(phy, ZX_PHY_EXT_ADDR, ZX_PHY_EXT_LDO) < 0) {
+		phy_unlock_mdio_bus(phy);
+		return;
+	}
+	ldo = __phy_read(phy, ZX_PHY_EXT_DATA);
+	if (__phy_write(phy, ZX_PHY_EXT_ADDR, zx_phy_tx_dac[0].reg) < 0) {
+		phy_unlock_mdio_bus(phy);
+		return;
+	}
+	dac0 = __phy_read(phy, ZX_PHY_EXT_DATA);
+
+	if (ldo != ZX_PHY_EXT_LDO_ON) {
+		__phy_write(phy, ZX_PHY_LDO_CTRL, ZX_PHY_LDO_CTRL_VAL);
+		zx_phy_ext_write(phy, ZX_PHY_EXT_LDO, ZX_PHY_EXT_LDO_ON);
+	}
+	for (i = 0; i < ARRAY_SIZE(zx_phy_tx_dac); i++)
+		zx_phy_ext_write(phy, zx_phy_tx_dac[i].reg,
+				 zx_phy_tx_dac[i].val);
+
+	phy_unlock_mdio_bus(phy);
+
+	dev_info(&phy->mdio.dev,
+		 "TX DAC: LDO %#06x, DAC0 %#06x (before fixup)\n", ldo, dac0);
+}
+
 static void zx_mac_link_up(struct phylink_config *config,
 			   struct phy_device *phy, unsigned int mode,
 			   phy_interface_t interface, int speed, int duplex,
@@ -275,6 +348,9 @@ static void zx_mac_link_up(struct phylink_config *config,
 
 	zx_port_set_speed(priv->adapter, priv->port, speed, duplex);
 	zx_port_enable(priv->adapter, priv->port, true);
+
+	if (phy)
+		zx_phy_tx_dac_fixup(phy);
 }
 
 static const struct phylink_mac_ops zx_phylink_mac_ops = {
