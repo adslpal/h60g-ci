@@ -69,6 +69,42 @@
 		serial1 = &serial1;
 	};
 
+	/*
+	 * ====================================================================
+	 * A9 PERIPHCLK = 500.0000 MHz  [MEASURED 2026-11-30, rev197]
+	 * ====================================================================
+	 * The CRM driver maps TOP_CLK_SEL[14:13] == 0 to "osc" (25 MHz) and
+	 * therefore registers cpu = 25 MHz, a9_periph = cpu/2 = 12.5 MHz.
+	 * That register value is what the silicon reads back, but the cores are
+	 * NOT running from the crystal -- they run from PLL_A9.
+	 *
+	 * Ground truth, measured in U-Boot (not extrapolated from uptime):
+	 *   mw.l 0x00800208 1   -- enable the A9 global timer counter
+	 *   read the 64-bit counter at 0x00800200 (low @+0x00, high @+0x04)
+	 *   -> 30 618 560 510 counts over 61.238 s
+	 *   -> 499 995 868 Hz       (CPU = 2x = 1.0 GHz)
+	 * Ten consecutive 6 s intervals agreed to within 0.03 %, so this is
+	 * 500 MHz, not an estimate.
+	 *
+	 * Consequences of the 12.5 MHz lie (ratio exactly 40):
+	 *   - clocksource/clockevent run 40x fast: uptime advanced 505 s in 11 s
+	 *     of wall clock;
+	 *   - every hrtimer fires 40x too often. The ethernet driver polls with
+	 *     a 1 ms hrtimer -> 25 us in reality -> ~40k NAPI schedules/s, the
+	 *     CPU lives in softirq and the shell never gets scheduled (tty echo
+	 *     still works, which is why it looked like a hard hang);
+	 *   - every udelay/mdelay is 40x too short, so MDIO bit-banging, PHY
+	 *     reset and link settling all fail -> no ping, ever.
+	 *
+	 * Pin the timer clock here instead of trusting the mux, so the sanechips
+	 * baseline (clk-zx279128s.c) stays untouched.
+	 */
+	cpu_periph_clk: clock-a9-periph {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <500000000>;
+	};
+
 	chosen {
 		stdout-path = "serial0:115200n8";
 	};
@@ -324,3 +360,30 @@
 	};
 };
 #endif
+
+/*
+ * ============================================================================
+ * Fix the A9 timers onto the measured 500 MHz PERIPHCLK.
+ *
+ * Both the global timer (clocksource) and the TWD timer (clockevent, and the
+ * per-CPU tick) take their rate with clk_get_rate() straight from the "clocks"
+ * phandle -- neither divides it. The sanechips dtsi points them at
+ * <&topcrm ZX279128S_TOP_A9_PERIPH>, which the CRM driver computes as
+ * 25 MHz / 2 = 12.5 MHz. Override to the real 500 MHz; see the long comment
+ * on clock-a9-periph above for how it was measured.
+ *
+ * The TWD watchdog is disabled, but it shares the same clock node, so it gets
+ * the same override to keep the tree honest.
+ * ============================================================================
+ */
+&{/soc/timer@800200} {
+	clocks = <&cpu_periph_clk>;
+};
+
+&{/soc/timer@800600} {
+	clocks = <&cpu_periph_clk>;
+};
+
+&{/soc/watchdog@800620} {
+	clocks = <&cpu_periph_clk>;
+};
