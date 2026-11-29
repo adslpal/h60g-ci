@@ -2037,10 +2037,24 @@ static ssize_t zx_eth_bufdump_read(struct file *f, char __user *ubuf,
 
 	if (zx_bufdump_bp < 0 || zx_bufdump_bp >= ZX_NUM_BUFFERS)
 		return -EINVAL;
+
+	/*
+	 * The arena is a *cached* linear map (see ZX_POOL_DMA), so the tags the
+	 * hardware wrote into this buffer sit in DRAM while the CPU still holds
+	 * stale lines.  Hand the range back to the CPU before looking at it.
+	 */
+	dma_sync_single_for_cpu(adapter->dev,
+				ZX_POOL_DMA(adapter, (u8 *)adapter->buffer_pool +
+					    (u32)zx_bufdump_bp * ZX_BUF_SIZE),
+				ZX_BUF_SIZE, DMA_FROM_DEVICE);
 	for (i = 0; i < 16; i++)
 		v[i] = readl((void __iomem *)((u8 *)adapter->buffer_pool +
 					      (u32)zx_bufdump_bp * ZX_BUF_SIZE +
 					      4 * i));
+	dma_sync_single_for_device(adapter->dev,
+				   ZX_POOL_DMA(adapter, (u8 *)adapter->buffer_pool +
+					       (u32)zx_bufdump_bp * ZX_BUF_SIZE),
+				   ZX_BUF_SIZE, DMA_FROM_DEVICE);
 
 	n = scnprintf(out, sizeof(out), "bp=%d", zx_bufdump_bp);
 	for (i = 0; i < 16; i++)
