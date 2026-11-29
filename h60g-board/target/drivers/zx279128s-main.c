@@ -1127,11 +1127,15 @@ static enum hrtimer_restart zx_eth_poll_timer(struct hrtimer *timer)
 	struct zx_eth_adapter *adapter =
 		container_of(timer, struct zx_eth_adapter, poll_timer);
 
-	if (adapter->open_count <= 0)
-		return HRTIMER_NORESTART;
-
+	/*
+	 * 无条件续期。以前 open_count<=0 时返回 NORESTART，而 open() 里
+	 * 启定时器时计数还是 0，回调一到期就把自己停了（轮询从此不再发生，
+	 * 表现为 rxq 有描述符但 consumed 永远是 0）。停止由 zx_eth_stop()
+	 * 里的 hrtimer_cancel() 负责，这里不需要提前退出。
+	 */
 	adapter->poll_ticks++;
-	napi_schedule(&adapter->napi);
+	if (adapter->open_count > 0)
+		napi_schedule(&adapter->napi);
 	hrtimer_forward_now(timer, us_to_ktime(ZX_POLL_US));
 	return HRTIMER_RESTART;
 }
@@ -1142,19 +1146,28 @@ static int zx_eth_open(struct net_device *netdev)
 {
 	struct zx_eth_priv *priv = netdev_priv(netdev);
 	struct zx_eth_adapter *adapter = priv->adapter;
+	bool first = (adapter->open_count == 0);
 
-	if (adapter->open_count == 0) {
+	/*
+	 * 关键顺序：先把 open_count 加一，再启动 1ms 定时器。
+	 * 反过来的话，pr_info 往 115200 串口写一行要好几毫秒，定时器就在
+	 * 这段时间里到期，回调看到 open_count==0 直接返回 NORESTART，
+	 * 轮询定时器从此永久消失 —— 环里堆着描述符但 consumed 永远是 0。
+	 */
+	adapter->open_count++;
+	if (first) {
 		napi_enable(&adapter->napi);
 		/* 1: masked —— 保持全屏蔽，见 zx_eth_poll() 中的活锁说明 */
 		writel(~0, adapter->base + ZX_TM_INT_MASK);
 		hrtimer_start(&adapter->poll_timer, us_to_ktime(ZX_POLL_US),
 			      HRTIMER_MODE_REL);
-		pr_info("zx_eth: open: poll timer started, IRQ kept masked\n");
 	}
-	adapter->open_count++;
 
 	phylink_start(priv->phylink);
 	netif_start_queue(netdev);
+
+	if (first)
+		pr_info("zx_eth: open: poll timer started, IRQ kept masked\n");
 	return 0;
 }
 
@@ -1407,8 +1420,9 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	int i;
 
 	rtnl_lock();
-	seq_printf(s, "arena=%pad open_count=%d\n",
-		   &adapter->buf_pool_dma, adapter->open_count);
+	seq_printf(s, "arena=%pad open_count=%d poll_ticks=%u\n",
+		   &adapter->buf_pool_dma, adapter->open_count,
+		   adapter->poll_ticks);
 	seq_printf(s, "tx_submitted=%u tx_completed=%u tx_pending=%u tx_done_excess=%u rx_resync=%u\n",
 		   adapter->tx_cur_idx, adapter->tx_complete_cnt,
 		   adapter->tx_pending, adapter->tx_done_excess,
