@@ -872,7 +872,17 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 			struct net_device *dest_dev;
 
 			dma_rmb();
-			bp = (((u8 *)desc)[7] >> 1) | ((u16)((u8 *)desc)[8] << 7);
+			/*
+			 * The buffer pointer is twelve bits wide because the pool
+			 * holds 4096 slots: byte 7 keeps bits 6:0 shifted left by
+			 * one, byte 8 keeps bits 11:7 in its low five bits.  Byte
+			 * 8 bit 5 is a flag, NOT bit 12 of the index.  Shifting
+			 * all eight bits of byte 8 in turned a buffer index of 16
+			 * into 4112, which is past the end of the pool, so every
+			 * frame the engine delivered was dropped as invalid.
+			 */
+			bp = (u16)((((u8 *)desc)[7] >> 1) |
+				   (((u16)((u8 *)desc)[8] & 0x1f) << 7)) & 0xfff;
 			len = (le32_to_cpu(desc[3]) >> 2) & 0x3fff;
 			port = (((u8 *)desc)[6] >> 3) ? ((((u8 *)desc)[6] >> 3) - 1) : 0;
 			if (bp < ZX_NUM_BUFFERS) {
@@ -920,8 +930,9 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 					d2 = adapter->rx_ring + q * ZX_RX_QUEUE_STRIDE +
 					     idx2 * ZX_DESC_SIZE;
 					dma_rmb();
-					bp2 = (((u8 *)d2)[7] >> 1) |
-					      ((u16)((u8 *)d2)[8] << 7);
+					bp2 = (u16)((((u8 *)d2)[7] >> 1) |
+						    (((u16)((u8 *)d2)[8] & 0x1f)
+						     << 7)) & 0xfff;
 					len2 = (le32_to_cpu(d2[3]) >> 2) & 0x3fff;
 					if (bp2 < ZX_NUM_BUFFERS &&
 					    len2 >= ETH_HLEN && len2 <= 1536) {
@@ -1424,6 +1435,35 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 			}
 		seq_printf(s, "rx_nonzero first=%d last=%d n=%d ring=%pad\n",
 			   first, last, n, &adapter->rx_ring_dma);
+
+		/*
+		 * Decode the first few non-zero slots so a single read tells
+		 * whether the bp/len bit fields line up with what the engine
+		 * actually wrote: bp has to stay below 4096 and len inside
+		 * 14..1536 for a frame to be accepted.
+		 */
+		{
+			int shown = 0;
+
+			for (q = 0; q < ZX_RX_QUEUES && shown < 6; q++)
+				for (k = 0; k < ZX_NUM_RX_DESC && shown < 6; k++) {
+					__le32 *e = d + ((q * ZX_NUM_RX_DESC + k) *
+							 (ZX_DESC_SIZE / sizeof(__le32)));
+					u8 *by = (u8 *)e;
+					u16 bp3, len3;
+
+					if (!(e[0] | e[1] | e[2] | e[3]))
+						continue;
+					bp3 = (u16)((by[7] >> 1) |
+						    (((u16)by[8] & 0x1f) << 7)) & 0xfff;
+					len3 = (le32_to_cpu(e[3]) >> 2) & 0x3fff;
+					seq_printf(s, "rxd@%d bp=%u len=%u ok=%d\n",
+						   q * ZX_NUM_RX_DESC + k, bp3, len3,
+						   bp3 < ZX_NUM_BUFFERS &&
+						   len3 >= ETH_HLEN && len3 <= 1536);
+					shown++;
+				}
+		}
 	}
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++)
