@@ -786,7 +786,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	unsigned int len = skb->len;
 	__le32 *desc;
 	u32 tx_idx;
-	u8 *buf_ptr;
+	u8 *buf, *buf_ptr;
 	int bp;
 
 	if (len > 1536) {
@@ -827,8 +827,25 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 	}
 
-	buf_ptr = (u8 *)adapter->buffer_pool + ((u32)bp * ZX_BUF_SIZE) +
-		  ((adapter->tx_mode & ZX_TX_MODE_BUF0) ? 0 : 16);
+	buf = (u8 *)adapter->buffer_pool + (u32)bp * ZX_BUF_SIZE;
+	buf_ptr = buf + ((adapter->tx_mode & ZX_TX_MODE_BUF0) ? 0 : 16);
+	/*
+	 * The switch reads the destination port out of the 16 byte header in
+	 * front of the frame.  Zeros there have never put a frame on the
+	 * wire; txhdr lets one boot replay the tag receive shows.
+	 */
+	if (zx_tx_hdr_arm && !(adapter->tx_mode & ZX_TX_MODE_BUF0)) {
+		u32 *h = (u32 *)buf;
+		u32 w0 = zx_tx_hdr[0];
+
+		if (!w0)
+			w0 = ZX_CLA_W0_FWD |
+			     ((u32)ZX_BRPORT(priv->port) << 12);
+		h[0] = w0;
+		h[1] = zx_tx_hdr[1];
+		h[2] = zx_tx_hdr[2];
+		h[3] = zx_tx_hdr[3];
+	}
 	if (skb_copy_bits(skb, 0, buf_ptr, len)) {
 		zx_tx_bp_cache_put(adapter, bp);
 		spin_unlock_bh(&adapter->tx_lock);
@@ -837,7 +854,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 	}
 	dma_sync_single_range_for_device(adapter->dev,
-					 ZX_POOL_DMA(adapter, buf_ptr), 0,
+					 ZX_POOL_DMA(adapter, buf), 0,
 					 ZX_BUF_SIZE, DMA_TO_DEVICE);
 
 	/*
@@ -1943,6 +1960,118 @@ static const struct file_operations zx_eth_txmode_fops = {
 };
 
 /*
+ * Every frame the switch handles carries a 16 byte header in front of the
+ * MAC header (the receive pool shows frames at buffer offset 16).  Receive
+ * shows the tag the hardware wrote; transmit has always been handed zeros,
+ * and word 0 is where the switch reads "forward to this port" from
+ * (ZX_CLA_W0_FWD bit 24, ZX_CLA_W0_EGRESS bits 15-12).  A zero tag may
+ * simply mean "drop".
+ *
+ *   cat txhdr                    print the four words and the arm state
+ *   echo "on" > txhdr            put the tag in front of every frame
+ *   echo "off" > txhdr           leave the headroom alone (default)
+ *   echo "w0 01003032" > txhdr   set one word (w0..w3)
+ *   echo "<bp>" > bufdump        pick a buffer
+ *   cat bufdump                  show its 16 header bytes and the frame
+ */
+static u32 zx_tx_hdr[4];
+static bool zx_tx_hdr_arm;
+static int zx_bufdump_bp = -1;
+
+static ssize_t zx_eth_txhdr_read(struct file *f, char __user *ubuf,
+				 size_t len, loff_t *off)
+{
+	char buf[64];
+	int n = scnprintf(buf, sizeof(buf), "armed=%u %08x %08x %08x %08x\n",
+			  zx_tx_hdr_arm ? 1 : 0,
+			  zx_tx_hdr[0], zx_tx_hdr[1], zx_tx_hdr[2], zx_tx_hdr[3]);
+
+	return simple_read_from_buffer(ubuf, len, off, buf, n);
+}
+
+static ssize_t zx_eth_txhdr_write(struct file *f, const char __user *ubuf,
+				  size_t len, loff_t *off)
+{
+	char buf[32];
+	unsigned int idx, val;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+
+	if (!strncmp(buf, "on", 2)) {
+		zx_tx_hdr_arm = true;
+	} else if (!strncmp(buf, "off", 3)) {
+		zx_tx_hdr_arm = false;
+	} else if (sscanf(buf, "w%u %x", &idx, &val) == 2 && idx < 4) {
+		zx_tx_hdr[idx] = val;
+	} else {
+		return -EINVAL;
+	}
+
+	return len;
+}
+
+static const struct file_operations zx_eth_txhdr_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_txhdr_read,
+	.write	= zx_eth_txhdr_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+static ssize_t zx_eth_bufdump_read(struct file *f, char __user *ubuf,
+				   size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char out[320];
+	int n, i;
+	u32 v[16];
+
+	if (zx_bufdump_bp < 0 || zx_bufdump_bp >= ZX_NUM_BUFFERS)
+		return -EINVAL;
+	for (i = 0; i < 16; i++)
+		v[i] = readl((void __iomem *)((u8 *)adapter->buffer_pool +
+					      (u32)zx_bufdump_bp * ZX_BUF_SIZE +
+					      4 * i));
+
+	n = scnprintf(out, sizeof(out), "bp=%d", zx_bufdump_bp);
+	for (i = 0; i < 16; i++)
+		n += scnprintf(out + n, sizeof(out) - n, " %08x", v[i]);
+	n += scnprintf(out + n, sizeof(out) - n, "\n");
+
+	return simple_read_from_buffer(ubuf, len, off, out, n);
+}
+
+static ssize_t zx_eth_bufdump_write(struct file *f, const char __user *ubuf,
+				    size_t len, loff_t *off)
+{
+	char buf[16];
+	int bp;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (kstrtoint(buf, 0, &bp) || bp < 0 || bp >= ZX_NUM_BUFFERS)
+		return -EINVAL;
+	zx_bufdump_bp = bp;
+
+	return len;
+}
+
+static const struct file_operations zx_eth_bufdump_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_bufdump_read,
+	.write	= zx_eth_bufdump_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
  * The board DTS inherited its ethernet interrupt number from a different
  * SoC, and on this board the TM interrupt is raised but never becomes
  * pending in the GIC, which is why this driver currently polls.  The
@@ -2029,6 +2158,8 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_devm_seqfile(adapter->dev, "rxdig", dir,
 				    zx_eth_rxdig_show);
 	debugfs_create_file("tx_mode", 0600, dir, adapter, &zx_eth_txmode_fops);
+	debugfs_create_file("txhdr", 0600, dir, adapter, &zx_eth_txhdr_fops);
+	debugfs_create_file("bufdump", 0600, dir, adapter, &zx_eth_bufdump_fops);
 	adapter->gicd = devm_ioremap(adapter->dev, ZX_GIC_DIST_BASE, 0x1000);
 	if (adapter->gicd)
 		debugfs_create_devm_seqfile(adapter->dev, "irq_probe", dir,
