@@ -691,6 +691,15 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 	}
 }
 
+/*
+ * 这台 SoC 没有实现 arch_dma_set_uncached()，dma_alloc_coherent() 交回来的
+ * 整个 arena 是可缓存的线性映射（dma_state 里 seg=ARM-lowmem-cached），
+ * 所以 cache 维护只能由驱动自己做 —— 光靠 dma_wmb()/dma_rmb() 挡不住
+ * 脏 cache 行，硬件写进 DRAM 的描述符 CPU 根本看不见。
+ */
+#define ZX_POOL_DMA(a, p)						\
+	((a)->buf_pool_dma + (dma_addr_t)((u8 *)(p) - (u8 *)(a)->buffer_pool))
+
 /* ---- TX path ------------------------------------------------------- */
 
 static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
@@ -751,6 +760,9 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
+	dma_sync_single_range_for_device(adapter->dev,
+					 ZX_POOL_DMA(adapter, buf_ptr), 0,
+					 ZX_BUF_SIZE, DMA_TO_DEVICE);
 
 	/*
 	 * The slot to fill is the driver's own tail, not the engine position:
@@ -817,6 +829,8 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 
 	dma_wmb();
+	dma_sync_single_for_device(adapter->dev, ZX_POOL_DMA(adapter, desc),
+				   ZX_DESC_SIZE, DMA_TO_DEVICE);
 	/*
 	 * Ring the doorbell, one descriptor at a time, exactly as the boot
 	 * loader does: the register takes a count of descriptors to hand to
@@ -857,6 +871,11 @@ static bool zx_is_own_addr(struct zx_eth_adapter *adapter, const u8 *addr)
 static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 {
 	int work_done = 0, q;
+
+	/* 先把硬件写进 DRAM 的描述符从 cache 里踢掉，否则读到的是旧行 */
+	dma_sync_single_for_cpu(adapter->dev, adapter->rx_ring_dma,
+				ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE,
+				DMA_FROM_DEVICE);
 
 	for (q = ZX_RX_QUEUES - 1; q >= 0 && work_done < budget; q--) {
 		u32 avail = readl(adapter->base + ZX_DMA_RX_QUEUE_CNT(q)) & 0xffff;
@@ -1005,6 +1024,10 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 			/* Deliver to the netdev of the ingress port */
 			dest_dev = port < ZX_NUM_PORTS ? adapter->ports[port] : NULL;
 
+			dma_sync_single_range_for_cpu(adapter->dev,
+				ZX_POOL_DMA(adapter,
+					    adapter->buffer_pool + bp * ZX_BUF_SIZE),
+				0, ZX_BUF_SIZE, DMA_FROM_DEVICE);
 			skb = napi_alloc_skb(&adapter->napi, len);
 			if (skb && dest_dev && (dest_dev->flags & IFF_UP)) {
 				dma_rmb();
@@ -1035,6 +1058,10 @@ static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 		if (rel[1] && zx_rx_release(adapter, q, 1, rel[1]))
 			adapter->rx_rel_fail++;
 	}
+	/* 把本轮清过的描述符刷回 DRAM，引擎才看得见 */
+	dma_sync_single_for_device(adapter->dev, adapter->rx_ring_dma,
+				   ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE,
+				   DMA_FROM_DEVICE);
 	return work_done;
 }
 
@@ -1490,69 +1517,74 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	}
 
 	/*
-	 * The same ring seen through an uncached ioremap().  On MIPS
-	 * dma_alloc_coherent() can hand back KSEG0 (cached) memory, in which
-	 * case the CPU keeps reading its own stale lines while the engine
-	 * writes straight to DRAM: the ring looks empty although the engine
-	 * filled it.  Comparing both views tells the two cases apart.
+	 * dma_alloc_coherent() on this platform hands back *cached* linear
+	 * memory (arch_dma_set_uncached() is not implemented for this SoC),
+	 * so the driver is on the hook for dma_sync_*().  Compare the ring
+	 * before and after a sync: if the engine is writing correct
+	 * descriptors that the CPU cannot see, the difference pins it on
+	 * cache coherency rather than on the engine never writing at all.
 	 */
 	{
 		const u32 span = 0x1000;
-		void __iomem *u = ioremap((phys_addr_t)adapter->rx_ring_dma, span);
 		__le32 *d = (__le32 *)adapter->rx_ring;
 		unsigned long pa = (unsigned long)adapter->rx_ring;
-		const char *seg = ((pa >> 29) == 5) ? "KSEG1-uncached"
-				: (((pa >> 29) == 4) ? "KSEG0-cached" : "other");
+		int k, n_cpu = 0, n_sync = 0, shown = 0;
+		const char *seg;
+
+		if ((pa >> 29) == 4)
+			seg = "KSEG0-cached";
+		else if ((pa >> 29) == 5)
+			seg = "KSEG1-uncached";
+		else if ((pa >> 28) == 0xc || (pa >> 28) == 0xd ||
+			 (pa >> 28) == 0xe)
+			seg = "ARM-lowmem-cached";
+		else
+			seg = "other";
 
 		seq_printf(s, "rxring virt=%px dma=%pad seg=%s\n",
 			   adapter->rx_ring, &adapter->rx_ring_dma, seg);
-		if (!u) {
-			seq_puts(s, "rxring ioremap failed\n");
-		} else {
-			int k, nu = 0, nu_cpu = 0, shown = 0;
 
-			for (k = 0; k < span / ZX_DESC_SIZE; k++) {
-				u32 w0 = readl(u + k * ZX_DESC_SIZE);
-				u32 w1 = readl(u + k * ZX_DESC_SIZE + 4);
-				u32 w2 = readl(u + k * ZX_DESC_SIZE + 8);
-				u32 w3 = readl(u + k * ZX_DESC_SIZE + 12);
-				u32 c0 = le32_to_cpu(d[k * 4]);
-				u32 c1 = le32_to_cpu(d[k * 4 + 1]);
-				u32 c2 = le32_to_cpu(d[k * 4 + 2]);
-				u32 c3 = le32_to_cpu(d[k * 4 + 3]);
+		for (k = 0; k < span / ZX_DESC_SIZE; k++)
+			if (d[k * 4] | d[k * 4 + 1] | d[k * 4 + 2] | d[k * 4 + 3])
+				n_cpu++;
 
-				if (w0 | w1 | w2 | w3)
-					nu++;
-				if (c0 | c1 | c2 | c3)
-					nu_cpu++;
-				if ((w0 | w1 | w2 | w3) && shown < 6) {
-					seq_printf(s, "udesc%d unc=%08x %08x %08x %08x cpu=%08x %08x %08x %08x\n",
-						   k, w0, w1, w2, w3, c0, c1, c2, c3);
+		dma_sync_single_for_cpu(adapter->dev, adapter->rx_ring_dma,
+					span, DMA_FROM_DEVICE);
+
+		for (k = 0; k < span / ZX_DESC_SIZE; k++) {
+			u32 a = le32_to_cpu(d[k * 4]);
+			u32 b = le32_to_cpu(d[k * 4 + 1]);
+			u32 c = le32_to_cpu(d[k * 4 + 2]);
+			u32 e = le32_to_cpu(d[k * 4 + 3]);
+
+			if (a | b | c | e) {
+				n_sync++;
+				if (shown < 6) {
+					seq_printf(s, "sdesc%d %08x %08x %08x %08x\n",
+						   k, a, b, c, e);
 					shown++;
 				}
 			}
-			seq_printf(s, "rxring uncached_n=%d cpu_n=%d\n", nu, nu_cpu);
-			iounmap(u);
+		}
+		seq_printf(s, "rxring before_sync=%d after_sync=%d\n",
+			   n_cpu, n_sync);
 
-			/*
-			 * Second opinion: the address the boot loader parks its
-			 * ring at.  If the engine were still writing there the
-			 * descriptors would show up here, which would mean the
-			 * address never took effect after all.
-			 */
-			u = ioremap((phys_addr_t)0x41a00000, span);
-			if (u) {
-				int nd = 0;
+		/*
+		 * Second opinion: the ring address the boot loader parks its own
+		 * descriptors at.  If the engine were still writing there these
+		 * would be live, which would mean the new address never took.
+		 */
+		{
+			__le32 *ub = (__le32 *)__va((phys_addr_t)0x41a00000);
+			int nd = 0;
 
-				for (k = 0; k < span / ZX_DESC_SIZE; k++)
-					if (readl(u + k * ZX_DESC_SIZE) |
-					    readl(u + k * ZX_DESC_SIZE + 4) |
-					    readl(u + k * ZX_DESC_SIZE + 8) |
-					    readl(u + k * ZX_DESC_SIZE + 12))
-						nd++;
-				seq_printf(s, "ubootring@41a00000 n=%d\n", nd);
-				iounmap(u);
-			}
+			for (k = 0; k < span / ZX_DESC_SIZE; k++)
+				if (le32_to_cpu(ub[k * 4]) ||
+				    le32_to_cpu(ub[k * 4 + 1]) ||
+				    le32_to_cpu(ub[k * 4 + 2]) ||
+				    le32_to_cpu(ub[k * 4 + 3]))
+					nd++;
+			seq_printf(s, "ubootring@41a00000 n=%d\n", nd);
 		}
 	}
 
