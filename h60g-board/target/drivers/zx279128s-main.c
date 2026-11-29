@@ -631,12 +631,25 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	memset(adapter->tx_ring, 0, ZX_NUM_TX_DESC * ZX_DESC_SIZE);
 	memset(adapter->rx_ring, 0, ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE);
 	/*
-	 * The engine position survives the hand over from the boot loader,
-	 * so start the ring where the engine already is: slot 0 is very
-	 * likely not the one it is looking at.
+	 * Start the ring at slot 0 and rewind the engine to slot 0 as well.
+	 *
+	 * The old code seeded this from ZX_DMA_TX_POS == 0x5c, which is not a
+	 * position at all but a free running counter: it returns 27712799 and
+	 * goes up by one on every single read.  tx_cur_idx therefore started
+	 * at 57439, i.e. slot 31 of this 64 entry ring, while the engine was
+	 * parked at slot 32 -- one slot ahead.  Once the ring was zeroed here
+	 * the engine found no valid descriptor in the slot it was waiting on
+	 * and stopped for good.  Everything written afterwards landed in
+	 * slots the engine had already passed: tx_submitted climbed past
+	 * 10000, all five MACs kept TX_FRAMES at 0, and ringing 0x54 did
+	 * nothing because the engine was not short of descriptors, it was
+	 * waiting on a slot that never became valid.
 	 */
-	adapter->tx_hw_pos = readl(base + ZX_DMA_TX_POS) & 0xffff;
-	adapter->tx_cur_idx = adapter->tx_hw_pos;
+	writel(0, base + ZX_DMA_TX_PTR0);
+	writel(0, base + ZX_DMA_TX_PTR1);
+	readl(base + ZX_DMA_TX_DONE);
+	adapter->tx_hw_pos = 0;
+	adapter->tx_cur_idx = 0;
 	for (i = 0; i < ZX_RX_QUEUES; i++) {
 		adapter->rx_cur_idx[i] = 0;
 		adapter->rx_synced[i] = false;
@@ -735,16 +748,16 @@ static void zx_tx_kick(struct zx_eth_adapter *adapter)
 
 static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 {
-	u32 pos = readl(adapter->base + ZX_DMA_TX_POS) & 0xffff;
-	u32 done = (pos - adapter->tx_hw_pos) & 0xffff;
+	u32 pos = readl(adapter->base + ZX_DMA_TX_POS) & (ZX_NUM_TX_DESC - 1);
+	u32 done = (pos - adapter->tx_hw_pos) & (ZX_NUM_TX_DESC - 1);
 	u32 n = min(done, adapter->tx_pending);
 	u32 i;
 
 	/*
 	 * 0x58 counts finished frames too but clears itself when read, which
 	 * made it useless for accounting once anything else read it.  The
-	 * position counter is monotonic, so take the advance as the number of
-	 * frames the engine consumed.
+	 * pointer at 0x24 is a real ring index (0..63), so the advance is how
+	 * many frames the engine consumed.
 	 */
 	for (i = 0; i < n; i++) {
 		u32 slot = (pos - n + i) & (ZX_NUM_TX_DESC - 1);
