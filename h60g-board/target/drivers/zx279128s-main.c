@@ -839,21 +839,28 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	buf = (u8 *)adapter->buffer_pool + (u32)bp * ZX_BUF_SIZE;
 	buf_ptr = buf + ((adapter->tx_mode & ZX_TX_MODE_BUF0) ? 0 : 16);
 	/*
-	 * The switch reads the destination port out of the 16 byte header in
-	 * front of the frame.  Zeros there have never put a frame on the
-	 * wire; txhdr lets one boot replay the tag receive shows.
+	 * The switch reads the 16 byte tag in front of the frame.  This used
+	 * to be left alone unless txhdr armed it, so the tag held whatever
+	 * the previous receiver left there, or zeros -- FWD clear, every
+	 * frame silently discarded by the switch.  Always fill it now; txhdr
+	 * can still override any word for experiments.
+	 *
+	 * The boot loader's tag for a 42 byte ARP is f1230032: flow=120,
+	 * FWD=1, bits 15-12 ZERO, low 16 bits 0x0032 = 50 = 42 + 8.  So the
+	 * low half carries the frame length plus an 8 byte preamble, not an
+	 * egress port.  Writing 3 into bits 15-12 (the old guess) put
+	 * 0x3000 in the length field and every frame got dropped.
 	 */
-	if (zx_tx_hdr_arm && !(adapter->tx_mode & ZX_TX_MODE_BUF0)) {
+	if (!(adapter->tx_mode & ZX_TX_MODE_BUF0)) {
 		u32 *h = (u32 *)buf;
-		u32 w0 = zx_tx_hdr[0];
+		u32 w0 = zx_tx_hdr_arm ? zx_tx_hdr[0] : 0;
 
 		if (!w0)
-			w0 = ZX_CLA_W0_FWD |
-			     ((u32)ZX_BRPORT(priv->port) << 12);
+			w0 = ZX_CLA_W0_FWD | (((u32)len + 8) & 0xffff);
 		h[0] = w0;
-		h[1] = zx_tx_hdr[1];
-		h[2] = zx_tx_hdr[2];
-		h[3] = zx_tx_hdr[3];
+		h[1] = zx_tx_hdr_arm ? zx_tx_hdr[1] : 0;
+		h[2] = zx_tx_hdr_arm ? zx_tx_hdr[2] : 0;
+		h[3] = zx_tx_hdr_arm ? zx_tx_hdr[3] : 0;
 	}
 	if (skb_copy_bits(skb, 0, buf_ptr, len)) {
 		zx_tx_bp_cache_put(adapter, bp);
