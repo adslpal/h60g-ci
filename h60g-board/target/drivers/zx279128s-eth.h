@@ -190,7 +190,17 @@
  * the boot loader and never reset by the driver, so the ring position is
  * already wherever its TFTP traffic left it - the driver has to adopt it.
  */
-#define ZX_DMA_TX_POS		(ZX_DMA_BASE + 0x5c)
+/*
+ * 0x5c is NOT a descriptor position.  It is a free running counter that
+ * increments on every read (measured 27712799 -> 27712800 -> 27712801),
+ * so seeding the ring or measuring the engine's advance from it is
+ * meaningless.  0x20/0x24 hold the real pointer: on a live system both
+ * read 0x20 (32), which is a legal slot in the 64 entry ring.
+ */
+#define ZX_DMA_TX_PTR0		(ZX_DMA_BASE + 0x20)
+#define ZX_DMA_TX_PTR1		(ZX_DMA_BASE + 0x24)
+#define ZX_DMA_TX_POS		ZX_DMA_TX_PTR1
+#define ZX_DMA_TX_FREERUN	(ZX_DMA_BASE + 0x5c)
 #define ZX_DMA_RX_QUEUE_CNT(q)	(ZX_DMA_BASE + 0x100 + ((q) * 4))
 
 /* Packet processor */
