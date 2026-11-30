@@ -17,15 +17,18 @@ SPARE_AREA_SKIP_BYTES register (0x230) at runtime.
 
 Signed-off-by: H60G OpenWrt Project
 ---
+ drivers/mtd/nand/raw/denali_dt.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
 
 diff --git a/drivers/mtd/nand/raw/denali_dt.c b/drivers/mtd/nand/raw/denali_dt.c
-index xxxxxxx..yyyyyyy 100644
+index 1234567..89abcde 100644
 --- a/drivers/mtd/nand/raw/denali_dt.c
 +++ b/drivers/mtd/nand/raw/denali_dt.c
-@@ -30,6 +30,14 @@ NAND_ECC_CAPS_SINGLE(denali_socfpga_ecc_caps, denali_calc_ecc_bytes,
- 		     512, 8, 15);
-+NAND_ECC_CAPS_SINGLE(denali_zte_ecc_caps, denali_calc_ecc_bytes,
-+		     512, 8, 24);
+@@ -28,6 +28,14 @@ static const struct denali_dt_data denali_socfpga_data = {
+ 	.ecc_caps = &denali_socfpga_ecc_caps,
+ };
+
++NAND_ECC_CAPS_SINGLE(denali_zte_ecc_caps, denali_calc_ecc_bytes, 512, 8, 24);
 +
 +static const struct denali_dt_data denali_zte_data = {
 +	.caps = 0,
@@ -33,26 +36,18 @@ index xxxxxxx..yyyyyyy 100644
 +	.ecc_caps = &denali_zte_ecc_caps,
 +};
 +
- static const struct denali_dt_data denali_socfpga_data = {
- 	.caps = DENALI_CAP_HW_ECC_FIXUP,
- 	.oob_skip_bytes = 2,
-@@ -60,6 +68,9 @@ static const struct of_device_id denali_nand_dt_ids[] = {
- 	{ .compatible = "altr,socfpga-denali-nand",
- 	  .data = &denali_socfpga_data, },
-+	{ .compatible = "zte,zx279128s-denali-nand",
-+	  .data = &denali_zte_data, },
- 	{ .compatible = "socionext,uniphier-denali-nand-v5a",
- 	  .data = &denali_uniphier_v5a_data, },
- 	{ .compatible = "socionext,uniphier-denali-nand-v5b",
-diff --git a/Documentation/devicetree/bindings/mtd/denali,nand.yaml b/Documentation/devicetree/bindings/mtd/denali,nand.yaml
-index aaaaaaa..bbbbbbb 100644
---- a/Documentation/devicetree/bindings/mtd/denali,nand.yaml
-+++ b/Documentation/devicetree/bindings/mtd/denali,nand.yaml
-@@ -15,6 +15,7 @@ properties:
-     enum:
-       - altr,socfpga-denali-nand
-       - socionext,uniphier-denali-nand-v5a
-       - socionext,uniphier-denali-nand-v5b
-+      - zte,zx279128s-denali-nand
+ static const struct denali_dt_data denali_uniphier_v5a_data = {
+ 	.caps = DENALI_CAP_HW_ECC_FIXUP |
+ 		DENALI_CAP_DMA_64BIT,
+@@ -58,6 +66,9 @@ static const struct of_device_id denali_nand_dt_ids[] = {
+ 	{
+ 		.compatible = "altr,socfpga-denali-nand",
+ 		.data = &denali_socfpga_data,
++	}, {
++		.compatible = "zte,zx279128s-denali-nand",
++		.data = &denali_zte_data,
+ 	}, {
+ 		.compatible = "socionext,uniphier-denali-nand-v5a",
+ 		.data = &denali_uniphier_v5a_data,
 --
 2.55.0
