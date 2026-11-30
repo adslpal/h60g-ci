@@ -616,6 +616,15 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	writel(ZX_RX_IRQ_USECS * 50, base + ZX_DMA_RX_IRQ_TIMER);
 	writel(ZX_RX_IRQ_FRAMES, base + ZX_DMA_RX_IRQ_FRAMES);
 	writel(0x7f,   base + ZX_DMA_BASE + 0x04);
+	/*
+	 * The boot loader runs with 0x48 = 4 and the driver has always left it
+	 * at 0.  Four is the descriptor size in 32 bit words, so the engine
+	 * cannot have been stepping through the ring correctly, and it is the
+	 * only TX register where the two differ and nothing explains the value.
+	 * Nothing so far has made it writable from userspace; writing it here,
+	 * before the engine is kicked, is the one place it can be done at all.
+	 */
+	writel(4,      base + ZX_DMA_BASE + 0x48);
 	writel(1,      base + ZX_DMA_BASE + 0x20);
 	writel(1,      base + ZX_DMA_BASE + 0x24);
 	/* The bootloader leaves 0x00131213 here, the stock firmware runs with
@@ -695,13 +704,15 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	 * loader left in DRAM and nothing written here can ever be sent.
 	 */
 	dev_info(adapter->dev,
-		 "tx ring dma %08x, readback 50=%08x 20=%08x 24=%08x 28=%08x 3c=%08x\n",
+		 "tx ring dma %08x, readback 50=%08x 20=%08x 24=%08x 28=%08x 3c=%08x 48=%08x 04=%08x\n",
 		 (u32)adapter->tx_ring_dma,
 		 readl(base + ZX_DMA_TX_RING_BASE),
 		 readl(base + ZX_DMA_TX_PTR0),
 		 readl(base + ZX_DMA_TX_PTR1),
 		 readl(base + ZX_DMA_BASE + 0x28),
-		 readl(base + ZX_DMA_RING_CFG));
+		 readl(base + ZX_DMA_RING_CFG),
+		 readl(base + ZX_DMA_BASE + 0x48),
+		 readl(base + ZX_DMA_BASE + 0x04));
 
 	dma_wmb();
 
@@ -843,6 +854,7 @@ static bool zx_tx_hdr_arm;
 static int zx_bufdump_bp = -1;
 static char zx_memdump_buf[1024];
 static char zx_txdump_buf[2048];
+static char zx_txring_buf[8192];
 
 static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 {
@@ -2365,6 +2377,42 @@ static const struct file_operations zx_eth_txdump_fops = {
 };
 
 /*
+ * txring: all 64 descriptors, nothing else.
+ *
+ * The engine stops after some dozens of frames, and the descriptor it gave
+ * up on is by definition the one just past the last one it finished, not
+ * necessarily one of the eight behind the tail that txdump shows.  Reading
+ * the whole ring costs four lines per slot and settles which slot carries
+ * the bad queue, buffer or length.
+ */
+static ssize_t zx_eth_txring_read(struct file *f, char __user *ubuf,
+				  size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	size_t n = 0;
+	int i;
+
+	for (i = 0; i < ZX_NUM_TX_DESC && n < sizeof(zx_txring_buf) - 64; i++) {
+		__le32 *d = (__le32 *)adapter->tx_ring +
+			    i * (ZX_DESC_SIZE / sizeof(__le32));
+
+		n += scnprintf(zx_txring_buf + n, sizeof(zx_txring_buf) - n,
+			       "%02d %08x %08x %08x %08x bp=%d\n",
+			       i, le32_to_cpu(d[0]), le32_to_cpu(d[1]),
+			       le32_to_cpu(d[2]), le32_to_cpu(d[3]),
+			       adapter->tx_bp_slot[i]);
+	}
+	return simple_read_from_buffer(ubuf, len, off, zx_txring_buf, n);
+}
+
+static const struct file_operations zx_eth_txring_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_txring_read,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
  * txreset: start the transmit ring over from slot 0.
  *
  * A few dozen frames after boot the engine stops reporting completions while
@@ -2390,6 +2438,17 @@ static ssize_t zx_eth_txreset_write(struct file *f, const char __user *ubuf,
 	adapter->tx_done_total = 0;
 	adapter->tx_pending = 0;
 	adapter->tx_complete_cnt = 0;
+	/*
+	 * Re-arm the transmit side exactly as the boot loader leaves it: ring
+	 * base, 4 KiB per descriptor, one transfer per descriptor, 64 slots,
+	 * 4 words per descriptor.  Everything here is what a working engine
+	 * runs with, so a reset cannot end up worse than a fresh boot.
+	 */
+	writel((u32)adapter->tx_ring_dma, adapter->base + ZX_DMA_TX_RING_BASE);
+	writel(0x1000, adapter->base + ZX_DMA_BASE + 0x28);
+	writel(1, adapter->base + ZX_DMA_BASE + 0x2c);
+	writel(4, adapter->base + ZX_DMA_BASE + 0x48);
+	writel(0x40, adapter->base + ZX_DMA_RING_CFG);
 	writel(0, adapter->base + ZX_DMA_TX_PTR0);
 	writel(0, adapter->base + ZX_DMA_TX_PTR1);
 	writel(1, adapter->base + ZX_DMA_TX_KICK);
@@ -2621,6 +2680,7 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_file("bufdump", 0600, dir, adapter, &zx_eth_bufdump_fops);
 	debugfs_create_file("memdump", 0600, dir, adapter, &zx_eth_memdump_fops);
 	debugfs_create_file("txdump", 0400, dir, adapter, &zx_eth_txdump_fops);
+	debugfs_create_file("txring", 0400, dir, adapter, &zx_eth_txring_fops);
 	debugfs_create_file("txreset", 0200, dir, adapter,
 			    &zx_eth_txreset_fops);
 	debugfs_create_file("txw", 0200, dir, adapter, &zx_eth_txw_fops);
