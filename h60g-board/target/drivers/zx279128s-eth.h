@@ -394,10 +394,11 @@ struct zx_eth_adapter {
 	dma_addr_t		tab1_dma;
 
 	u32			tx_cur_idx;
-	u32			tx_hw_pos;		/* last engine position seen */
+	u32			tx_hw_pos;		/* frames the engine has finished */
 	u32			tx_pending;
 	u32			tx_complete_cnt;
 	u32			tx_done_excess;
+	u32			tx_done_total;		/* 0x58 only counts since last read */
 	u32			bmu_free_slots;
 	u32			bmu_alloc_fail;
 	u32			bmu_alloc_late;		/* buffers of timed-out requests */
