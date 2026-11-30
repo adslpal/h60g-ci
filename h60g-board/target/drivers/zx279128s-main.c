@@ -669,8 +669,14 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	 * producer index to 0x24, which is the only write that has ever made
 	 * this engine take a descriptor.
 	 */
-	writel(0, base + ZX_DMA_TX_PTR0);
-	writel(0, base + ZX_DMA_TX_PTR1);
+	/*
+	 * 厂商 pon_tm_dma_init() 把 0x20/0x24 当**静态配置**写 32，就是 TM
+	 * 队列号，每帧不再改它。本驱动原来每帧把 tx_cur_idx 写进 0x24，等于
+	 * 每发一帧就换一次发送队列号。两种都保留：tx_kick_mode 决定 xmit
+	 * 里到底写哪个寄存器。
+	 */
+	writel(32, base + ZX_DMA_TX_PTR0);
+	writel(32, base + ZX_DMA_TX_PTR1);
 	readl(base + ZX_DMA_TX_DONE);
 	adapter->tx_hw_pos = 0;
 	adapter->tx_done_total = 0;
@@ -692,9 +698,13 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	memset(adapter->tx_bp_slot, 0xff, sizeof(adapter->tx_bp_slot));
 
 	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING_BASE);
-	/* 0x60 stays as the boot loader leaves it: nothing proves it is a
-	 * second ring, and pointing it at the same one could double-send.
+	/*
+	 * 厂商代码把 TX 环基址写在 0x60，本驱动写在 0x50（U-Boot 里 0x50
+	 * 装的确实是它自己的环地址 0x429c0000）。两个都写，由 tx_ring_60
+	 * 决定写不写第二个；哪一种能让引擎真正取指，上板一比就知道。
 	 */
+	if (adapter->tx_ring_60)
+		writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
 	writel(0x00400040,             base + ZX_DMA_RING_CFG);
 	readl(base + ZX_DMA_TX_DONE);
 
@@ -801,8 +811,22 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 	 * TX_FRAMES sat at zero.  Progress has to come from the hardware.
 	 */
 	u32 fin = readl(adapter->base + ZX_DMA_TX_DONE) & 0xffff;
+	/*
+	 * 厂商的完成数是 0x68，同样是读即清零。两个都收：哪一个真的动，
+	 * dma_state 里 tx_completed / tx_completed68 分开看得见。0x68 恒读 0
+	 * 时它贡献 0，不会把账算错。
+	 */
+	u32 finv = readl(adapter->base + ZX_DMA_TX_DONE_V) & 0xffff;
 	u32 done, n, first, i;
 
+	adapter->tx_done_v_total += finv;
+	/*
+	 * 取两者的大值而不是相加：如果两个寄存器都在动，它们数的是同一批
+	 * 帧，相加会让 tx_hw_pos 跑成两倍、把还没发出去的槽的 buffer 提前
+	 * 归还。
+	 */
+	if (finv > fin)
+		fin = finv;
 	adapter->tx_done_total += fin;
 	done = (adapter->tx_done_total - adapter->tx_hw_pos) & 0xffff;
 	if (done > adapter->tx_pending) {
@@ -1019,18 +1043,29 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	dma_sync_single_for_device(adapter->dev, ZX_POOL_DMA(adapter, desc),
 				   ZX_DESC_SIZE, DMA_TO_DEVICE);
 	/*
-	 * Publish the producer index.  0x24 is the tail the engine watches:
-	 * handing it the absolute number of descriptors enqueued is the only
-	 * write that has ever moved this transmitter.  Writing 42 there while
-	 * the ring held 42 frames took tx_completed from 0 to 42, emptied
-	 * 0x58 and finally raised MAC2 TX_FRAMES from 6 to 39; smaller values
-	 * afterwards were ignored because the engine was already past them.
-	 * tx_cur_idx is exactly that absolute count, kept as a free running
-	 * 16 bit value so the wrap at 64 cannot look like a step backwards.
+	 * 门铃有四种写法，运行时可切（debugfs txk），因为一口气试完比一次
+	 * 编译 50 分钟强：
+	 *   0  老写法：0x24 = 已入环总数，再写 0x54 = 1
+	 *   1  厂商写法：0x24 保持 32（静态队列号），每帧只写 0x64 = 1
+	 *   2  混合：0x24 = 总数 + 0x64 = 1
+	 *   3  只写 0x54 = 1（0x24 不动）
 	 */
-	writel(adapter->tx_cur_idx, base + ZX_DMA_TX_PTR1);
-	writel(1, base + ZX_DMA_TX_KICK);
-
+	switch (adapter->tx_kick_mode) {
+	case 1:
+		writel(1, base + ZX_DMA_TX_KICK_V);
+		break;
+	case 2:
+		writel(adapter->tx_cur_idx, base + ZX_DMA_TX_PTR1);
+		writel(1, base + ZX_DMA_TX_KICK_V);
+		break;
+	case 3:
+		writel(1, base + ZX_DMA_TX_KICK);
+		break;
+	default:
+		writel(adapter->tx_cur_idx, base + ZX_DMA_TX_PTR1);
+		writel(1, base + ZX_DMA_TX_KICK);
+		break;
+	}
 	adapter->tx_pending++;
 	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT) {
 		int p;
@@ -1618,6 +1653,10 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		   adapter->tx_cur_idx, adapter->tx_complete_cnt,
 		   adapter->tx_pending, adapter->tx_done_excess,
 		   adapter->rx_resync_cnt);
+	seq_printf(s, "txk=%u txr60=%u tx_done58=%u tx_done68=%u tx_hw_pos=%u\n",
+		   adapter->tx_kick_mode, adapter->tx_ring_60,
+		   adapter->tx_done_total & 0xffff,
+		   adapter->tx_done_v_total, adapter->tx_hw_pos);
 	seq_printf(s, "rx_alias=%u rx_nobuf=%u rx_rel_fail=%u rx_bad=%u\n",
 		   adapter->rx_alias_cnt, adapter->rx_nobuf_cnt,
 		   adapter->rx_rel_fail, adapter->rx_bad_cnt);
@@ -2069,6 +2108,90 @@ static const struct file_operations zx_eth_txmode_fops = {
 };
 
 /*
+ * 门铃变体 / 第二个环基址，都做成运行时可写，一次上电扫完：
+ *
+ *   echo 0 > txk    写 0x24=总入环数 + 0x54=1（老写法）
+ *   echo 1 > txk    0x24 保持 32，每帧只写 0x64=1（厂商写法）
+ *   echo 2 > txk    0x24=总入环数 + 0x64=1
+ *   echo 3 > txk    只写 0x54=1
+ *   echo 1 > txr60  同时把环基址写进 0x60
+ */
+static ssize_t zx_eth_txk_read(struct file *f, char __user *ubuf,
+			       size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char buf[8];
+	int n = scnprintf(buf, sizeof(buf), "%u\n", adapter->tx_kick_mode);
+
+	return simple_read_from_buffer(ubuf, len, off, buf, n);
+}
+
+static ssize_t zx_eth_txk_write(struct file *f, const char __user *ubuf,
+				size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char buf[8];
+	unsigned int v;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (kstrtouint(buf, 0, &v) || v > 3)
+		return -EINVAL;
+	adapter->tx_kick_mode = v;
+	return len;
+}
+
+static const struct file_operations zx_eth_txk_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_txk_read,
+	.write	= zx_eth_txk_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+static ssize_t zx_eth_txr60_read(struct file *f, char __user *ubuf,
+				 size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char buf[8];
+	int n = scnprintf(buf, sizeof(buf), "%u\n", adapter->tx_ring_60);
+
+	return simple_read_from_buffer(ubuf, len, off, buf, n);
+}
+
+static ssize_t zx_eth_txr60_write(struct file *f, const char __user *ubuf,
+				  size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char buf[8];
+	unsigned int v;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (kstrtouint(buf, 0, &v) || v > 1)
+		return -EINVAL;
+	adapter->tx_ring_60 = v;
+	/* 立刻生效，不用重新 open */
+	writel((u32)adapter->tx_ring_dma,
+	       adapter->base + (v ? ZX_DMA_TX_RING : ZX_DMA_TX_RING_BASE));
+	return len;
+}
+
+static const struct file_operations zx_eth_txr60_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_txr60_read,
+	.write	= zx_eth_txr60_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
  * Every frame the switch handles carries a 16 byte header in front of the
  * MAC header (the receive pool shows frames at buffer offset 16).  Receive
  * shows the tag the hardware wrote; transmit has always been handed zeros,
@@ -2326,14 +2449,15 @@ static ssize_t zx_eth_txdump_read(struct file *f, char __user *ubuf,
 
 	n += scnprintf(zx_txdump_buf + n, sizeof(zx_txdump_buf) - n,
 		       "mode=%u cur=%u pending=%u starved=%u done=%u "
-		       "ptr0=%08x ptr1=%08x c58=%08x c54=%08x\n",
+		       "ptr0=%08x ptr1=%08x c58=%08x c54=%08x txk=%u r60=%u\n",
 		       adapter->tx_mode, adapter->tx_cur_idx,
 		       adapter->tx_pending, adapter->tx_bp_starved,
 		       adapter->tx_done_total,
 		       readl(adapter->base + ZX_DMA_TX_PTR0),
 		       readl(adapter->base + ZX_DMA_TX_PTR1),
 		       readl(adapter->base + ZX_DMA_TX_DONE),
-		       readl(adapter->base + ZX_DMA_TX_KICK));
+		       readl(adapter->base + ZX_DMA_TX_KICK),
+		       adapter->tx_kick_mode, adapter->tx_ring_60);
 
 	/*
 	 * The slots that matter are the ones just behind the driver's tail:
@@ -2445,13 +2569,20 @@ static ssize_t zx_eth_txreset_write(struct file *f, const char __user *ubuf,
 	 * runs with, so a reset cannot end up worse than a fresh boot.
 	 */
 	writel((u32)adapter->tx_ring_dma, adapter->base + ZX_DMA_TX_RING_BASE);
+	if (adapter->tx_ring_60)
+		writel((u32)adapter->tx_ring_dma,
+		       adapter->base + ZX_DMA_TX_RING);
 	writel(0x1000, adapter->base + ZX_DMA_BASE + 0x28);
 	writel(1, adapter->base + ZX_DMA_BASE + 0x2c);
 	writel(4, adapter->base + ZX_DMA_BASE + 0x48);
-	writel(0x40, adapter->base + ZX_DMA_RING_CFG);
-	writel(0, adapter->base + ZX_DMA_TX_PTR0);
-	writel(0, adapter->base + ZX_DMA_TX_PTR1);
-	writel(1, adapter->base + ZX_DMA_TX_KICK);
+	writel(0x00400040, adapter->base + ZX_DMA_RING_CFG);
+	writel(32, adapter->base + ZX_DMA_TX_PTR0);
+	writel(32, adapter->base + ZX_DMA_TX_PTR1);
+	adapter->tx_done_v_total = 0;
+	if (adapter->tx_kick_mode == 1 || adapter->tx_kick_mode == 2)
+		writel(1, adapter->base + ZX_DMA_TX_KICK_V);
+	else
+		writel(1, adapter->base + ZX_DMA_TX_KICK);
 	spin_unlock_irqrestore(&adapter->tx_lock, flags);
 
 	for (i = 0; i < ZX_NUM_PORTS; i++)
@@ -2676,6 +2807,8 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_devm_seqfile(adapter->dev, "rxdig", dir,
 				    zx_eth_rxdig_show);
 	debugfs_create_file("tx_mode", 0600, dir, adapter, &zx_eth_txmode_fops);
+	debugfs_create_file("txk", 0600, dir, adapter, &zx_eth_txk_fops);
+	debugfs_create_file("txr60", 0600, dir, adapter, &zx_eth_txr60_fops);
 	debugfs_create_file("txhdr", 0600, dir, adapter, &zx_eth_txhdr_fops);
 	debugfs_create_file("bufdump", 0600, dir, adapter, &zx_eth_bufdump_fops);
 	debugfs_create_file("memdump", 0600, dir, adapter, &zx_eth_memdump_fops);
@@ -2744,6 +2877,12 @@ static int zx_eth_probe(struct platform_device *pdev)
 	 */
 	adapter->tx_mode = 1;
 	adapter->txq_ovr = 0xffffffff;
+	/*
+	 * 默认走厂商那一组：0x24 保持静态队列号，每帧只踢 0x64。老写法在
+	 * 这块板上跑了两百多版都没让引擎取描述符，不值得再当默认值。
+	 */
+	adapter->tx_kick_mode = 1;
+	adapter->tx_ring_60 = 1;
 	spin_lock_init(&adapter->tx_lock);
 	spin_lock_init(&adapter->tx_bp_lock);
 	spin_lock_init(&adapter->bmu_free_lock);
