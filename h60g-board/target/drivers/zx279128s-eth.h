@@ -374,6 +374,10 @@ struct zx_eth_adapter {
 	void __iomem		*gicd;
 	/* Transmit descriptor layout, selectable at run time, see tx_mode */
 	u32			tx_mode;
+	/* Last PHY seen in mac_link_up, for the phyrw test file */
+	struct phy_device	*phy;
+	/* Force the d0 queue id, 0xffffffff keeps the layout's own value */
+	u32			txq_ovr;
 	u32			irq_hits;
 	u32			poll_ticks;
 
