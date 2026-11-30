@@ -36,6 +36,7 @@
 #include <linux/platform_device.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 
 #include "zx279128s-eth.h"
@@ -648,15 +649,17 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	 * loader read back 0x00090009 after nine TFTP frames -- so the driver
 	 * started at slot 31 of a 64 entry ring and overwrote the wrong slots.
 	 *
-	 * 0x20 / 0x24 are left at the boot loader value of 1.  prog_dma_init()
-	 * in the vendor tree writes 32 there, and the earlier port copied that,
-	 * but with 32 the engine never took a descriptor.  These are also not a
-	 * ring index: writing 42 into 0x24 was the only thing that ever made the
-	 * transmitter move, while writing 13, 14, 17 or 76 did nothing, which
-	 * rules out an index and fits a channel enable bit map.
+	 * 0x20 and 0x24 are the engine's consumer index and the software's
+	 * producer index.  Reading them back from the boot loader after its
+	 * nine TFTP frames gave 0x20 = 1 and 0x24 = 1 with 0x58 = 9 and
+	 * 0x5c = 0x00090009, so the pair sits at the head of the ring while
+	 * the finished count runs free: they are ring positions, not a bit
+	 * map.  Both start at zero here, and every transmit publishes the new
+	 * producer index to 0x24, which is the only write that has ever made
+	 * this engine take a descriptor.
 	 */
-	writel(1, base + ZX_DMA_TX_PTR0);
-	writel(1, base + ZX_DMA_TX_PTR1);
+	writel(0, base + ZX_DMA_TX_PTR0);
+	writel(0, base + ZX_DMA_TX_PTR1);
 	readl(base + ZX_DMA_TX_DONE);
 	adapter->tx_hw_pos = 0;
 	adapter->tx_done_total = 0;
@@ -683,6 +686,20 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	 */
 	writel(0x00400040,             base + ZX_DMA_RING_CFG);
 	readl(base + ZX_DMA_TX_DONE);
+
+	/*
+	 * Read the transmit registers back once.  If 0x50 does not hold the
+	 * ring just installed, the engine is still walking the ring the boot
+	 * loader left in DRAM and nothing written here can ever be sent.
+	 */
+	dev_info(adapter->dev,
+		 "tx ring dma %08x, readback 50=%08x 20=%08x 24=%08x 28=%08x 3c=%08x\n",
+		 (u32)adapter->tx_ring_dma,
+		 readl(base + ZX_DMA_TX_RING_BASE),
+		 readl(base + ZX_DMA_TX_PTR0),
+		 readl(base + ZX_DMA_TX_PTR1),
+		 readl(base + ZX_DMA_BASE + 0x28),
+		 readl(base + ZX_DMA_RING_CFG));
 
 	dma_wmb();
 
@@ -765,13 +782,10 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 	 * field, so the total has to be accumulated here.
 	 *
 	 * The previous version decoded a ring index out of 0x24 and treated the
-	 * difference as progress.  But 0x24 is not an index at all - the boot
-	 * loader runs with 1 there, and writing 42 into it by hand was the only
-	 * value that ever moved the transmitter, while 13, 14, 17, 76 and 0 did
-	 * nothing.  Reading it back therefore reported whatever had last been
-	 * written, so tx_completed marched in lockstep with tx_submitted while
-	 * MAC TX_FRAMES sat at zero: the driver was reporting its own write as
-	 * engine progress.
+	 * difference as progress.  But 0x24 is the producer tail the driver
+	 * itself publishes, so reading it back just echoed the last write:
+	 * tx_completed marched in lockstep with tx_submitted while MAC
+	 * TX_FRAMES sat at zero.  Progress has to come from the hardware.
 	 */
 	u32 fin = readl(adapter->base + ZX_DMA_TX_DONE) & 0xffff;
 	u32 done, n, first, i;
@@ -825,6 +839,7 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 static u32 zx_tx_hdr[4];
 static bool zx_tx_hdr_arm;
 static int zx_bufdump_bp = -1;
+static char zx_memdump_buf[1024];
 
 static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 {
@@ -980,12 +995,16 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	dma_sync_single_for_device(adapter->dev, ZX_POOL_DMA(adapter, desc),
 				   ZX_DESC_SIZE, DMA_TO_DEVICE);
 	/*
-	 * Ring the doorbell, one descriptor at a time, exactly as the boot
-	 * loader does: the register takes a count of descriptors to hand to
-	 * the engine, and the engine starts at the slot its position counter
-	 * points to.  Nothing else on this part kicks the transmitter - 0x64,
-	 * which the driver used to write, is inert.
+	 * Publish the producer index.  0x24 is the tail the engine watches:
+	 * handing it the absolute number of descriptors enqueued is the only
+	 * write that has ever moved this transmitter.  Writing 42 there while
+	 * the ring held 42 frames took tx_completed from 0 to 42, emptied
+	 * 0x58 and finally raised MAC2 TX_FRAMES from 6 to 39; smaller values
+	 * afterwards were ignored because the engine was already past them.
+	 * tx_cur_idx is exactly that absolute count, kept as a free running
+	 * 16 bit value so the wrap at 64 cannot look like a step backwards.
 	 */
+	writel(adapter->tx_cur_idx, base + ZX_DMA_TX_PTR1);
 	writel(1, base + ZX_DMA_TX_KICK);
 
 	adapter->tx_pending++;
@@ -2137,6 +2156,90 @@ static const struct file_operations zx_eth_bufdump_fops = {
 };
 
 /*
+ * memdump: peek at any physical address, 32 bit words.
+ *
+ *   echo "0x429c0000 32" > memdump
+ *   cat memdump
+ *
+ * There is no /dev/mem on this target, and the descriptor ring the boot
+ * loader built is the only sample of a transmit descriptor that is known
+ * to have worked.  Reading it back after Linux has booted is how the
+ * valid bit and the queue field can be confirmed against real hardware
+ * instead of inferred from a register dump.
+ */
+static u32 zx_memdump_addr;
+static u32 zx_memdump_words = 16;
+
+static ssize_t zx_eth_memdump_read(struct file *f, char __user *ubuf,
+				   size_t len, loff_t *off)
+{
+	void __iomem *map;
+	u32 base, words, i, off_in_page;
+	size_t n = 0;
+	int ret;
+
+	words = min(zx_memdump_words, 64u);
+	base = zx_memdump_addr & 0xfffff000u;
+	off_in_page = zx_memdump_addr - base;
+
+	map = ioremap(base, 0x1000);
+	if (!map)
+		return -ENOMEM;
+
+	n = scnprintf(zx_memdump_buf, sizeof(zx_memdump_buf),
+		      "phys %08x (%u words)\n", zx_memdump_addr, words);
+	for (i = 0; i < words && n < sizeof(zx_memdump_buf) - 32; i++) {
+		u32 v;
+
+		if (off_in_page + 4 * i >= 0x1000)
+			break;
+		v = readl(map + off_in_page + 4 * i);
+		n += scnprintf(zx_memdump_buf + n, sizeof(zx_memdump_buf) - n,
+			       "%08x %08x\n", zx_memdump_addr + 4 * i, v);
+	}
+	iounmap(map);
+
+	ret = simple_read_from_buffer(ubuf, len, off, zx_memdump_buf, n);
+	return ret;
+}
+
+static ssize_t zx_eth_memdump_write(struct file *f, const char __user *ubuf,
+				    size_t len, loff_t *off)
+{
+	char buf[40];
+	char *sep;
+	u32 addr, words = 16;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+
+	sep = strchr(buf, ' ');
+	if (sep) {
+		*sep = '\0';
+		if (kstrtou32(sep + 1, 0, &words))
+			words = 16;
+	}
+	if (kstrtou32(buf, 0, &addr))
+		return -EINVAL;
+
+	zx_memdump_addr = addr;
+	zx_memdump_words = words;
+
+	return len;
+}
+
+static const struct file_operations zx_eth_memdump_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_memdump_read,
+	.write	= zx_eth_memdump_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
  * The board DTS inherited its ethernet interrupt number from a different
  * SoC, and on this board the TM interrupt is raised but never becomes
  * pending in the GIC, which is why this driver currently polls.  The
@@ -2225,6 +2328,7 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_file("tx_mode", 0600, dir, adapter, &zx_eth_txmode_fops);
 	debugfs_create_file("txhdr", 0600, dir, adapter, &zx_eth_txhdr_fops);
 	debugfs_create_file("bufdump", 0600, dir, adapter, &zx_eth_bufdump_fops);
+	debugfs_create_file("memdump", 0600, dir, adapter, &zx_eth_memdump_fops);
 	adapter->gicd = devm_ioremap(adapter->dev, ZX_GIC_DIST_BASE, 0x1000);
 	if (adapter->gicd)
 		debugfs_create_devm_seqfile(adapter->dev, "irq_probe", dir,
