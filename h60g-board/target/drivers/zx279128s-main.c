@@ -698,6 +698,18 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	memset(adapter->tx_bp_slot, 0xff, sizeof(adapter->tx_bp_slot));
 
 	/*
+	 * Hand transmit a fixed slice off the top of the pool.  Nothing else
+	 * hands out buffer indices on this part: the BMU allocation handshake
+	 * never returns a valid id, and the receive path keeps its indices
+	 * inside its own ring (it only releases slots).  Without this the
+	 * cache stayed empty and every transmit was dropped before a
+	 * descriptor was written, so the ring never held a frame the engine
+	 * could have fetched.
+	 */
+	for (i = 0; i < ZX_TX_BP_CACHE; i++)
+		zx_tx_bp_cache_put(adapter, ZX_TX_BP_FIRST + i);
+
+	/*
 	 * 0x50 is not the ring base.  The reference driver writes
 	 * "buffer pool + 0xb00000" here -- a 1 MiB descriptor area that sits
 	 * between the buffer pool and the ring (the ring lives at pool +
