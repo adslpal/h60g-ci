@@ -594,16 +594,27 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	writel((u32)adapter->rx_ring_dma, base + ZX_TM_BUF_F0);
 	writel(16, base + ZX_TM_CONFIG_START);
 
-	/* DMA and TM control values from the vendor pon_tm_dma_init() and
-	 * the stock firmware, programmed before the BMU is configured.
+	/* DMA and TM control values, taken from the boot loader while it was
+	 * transmitting over TFTP (ub-regs.json, the only state on this board
+	 * where the transmitter is known to work).
+	 *
+	 * 0x28 is not "1".  The boot loader runs with 0x1000 = 4096 there and
+	 * the ported code wrote 1, which is a byte ceiling of one: the engine
+	 * took every descriptor and put nothing on the wire.  MAC TX_FRAMES
+	 * stayed at zero for the whole bring up because of this single word.
+	 *
+	 * 0x20 / 0x24 are 1 in the boot loader, not 32 (vendor init value) and
+	 * not 0 (what this driver wrote until now).  Writing 42 into 0x24 by
+	 * hand was the one thing that ever moved the transmitter, which is
+	 * consistent with a bit per TX channel rather than an index.
 	 */
-	writel(1,      base + ZX_DMA_BASE + 0x28);
+	writel(0x1000, base + ZX_DMA_BASE + 0x28);
 	writel(1,      base + ZX_DMA_BASE + 0x2c);
 	writel(ZX_RX_IRQ_USECS * 50, base + ZX_DMA_RX_IRQ_TIMER);
 	writel(ZX_RX_IRQ_FRAMES, base + ZX_DMA_RX_IRQ_FRAMES);
 	writel(0x7f,   base + ZX_DMA_BASE + 0x04);
-	writel(32,     base + ZX_DMA_BASE + 0x20);
-	writel(32,     base + ZX_DMA_BASE + 0x24);
+	writel(1,      base + ZX_DMA_BASE + 0x20);
+	writel(1,      base + ZX_DMA_BASE + 0x24);
 	/* The bootloader leaves 0x00131213 here, the stock firmware runs with
 	 * 0x00131217.
 	 */
@@ -631,24 +642,24 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	memset(adapter->tx_ring, 0, ZX_NUM_TX_DESC * ZX_DESC_SIZE);
 	memset(adapter->rx_ring, 0, ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE);
 	/*
-	 * Start the ring at slot 0 and rewind the engine to slot 0 as well.
+	 * Start the ring at slot 0 on the software side.  The old code seeded
+	 * this from ZX_DMA_TX_POS == 0x5c, which is not a position at all: it
+	 * returns both counters packed as (sent << 16) | done -- the boot
+	 * loader read back 0x00090009 after nine TFTP frames -- so the driver
+	 * started at slot 31 of a 64 entry ring and overwrote the wrong slots.
 	 *
-	 * The old code seeded this from ZX_DMA_TX_POS == 0x5c, which is not a
-	 * position at all but a free running counter: it returns 27712799 and
-	 * goes up by one on every single read.  tx_cur_idx therefore started
-	 * at 57439, i.e. slot 31 of this 64 entry ring, while the engine was
-	 * parked at slot 32 -- one slot ahead.  Once the ring was zeroed here
-	 * the engine found no valid descriptor in the slot it was waiting on
-	 * and stopped for good.  Everything written afterwards landed in
-	 * slots the engine had already passed: tx_submitted climbed past
-	 * 10000, all five MACs kept TX_FRAMES at 0, and ringing 0x54 did
-	 * nothing because the engine was not short of descriptors, it was
-	 * waiting on a slot that never became valid.
+	 * 0x20 / 0x24 are left at the boot loader value of 1.  prog_dma_init()
+	 * in the vendor tree writes 32 there, and the earlier port copied that,
+	 * but with 32 the engine never took a descriptor.  These are also not a
+	 * ring index: writing 42 into 0x24 was the only thing that ever made the
+	 * transmitter move, while writing 13, 14, 17 or 76 did nothing, which
+	 * rules out an index and fits a channel enable bit map.
 	 */
-	writel(0, base + ZX_DMA_TX_PTR0);
-	writel(0, base + ZX_DMA_TX_PTR1);
+	writel(1, base + ZX_DMA_TX_PTR0);
+	writel(1, base + ZX_DMA_TX_PTR1);
 	readl(base + ZX_DMA_TX_DONE);
 	adapter->tx_hw_pos = 0;
+	adapter->tx_done_total = 0;
 	adapter->tx_cur_idx = 0;
 	for (i = 0; i < ZX_RX_QUEUES; i++) {
 		adapter->rx_cur_idx[i] = 0;
@@ -748,19 +759,34 @@ static void zx_tx_kick(struct zx_eth_adapter *adapter)
 
 static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 {
-	u32 pos = readl(adapter->base + ZX_DMA_TX_POS) & (ZX_NUM_TX_DESC - 1);
-	u32 done = (pos - adapter->tx_hw_pos) & (ZX_NUM_TX_DESC - 1);
-	u32 n = min(done, adapter->tx_pending);
-	u32 i;
-
 	/*
-	 * 0x58 counts finished frames too but clears itself when read, which
-	 * made it useless for accounting once anything else read it.  The
-	 * pointer at 0x24 is a real ring index (0..63), so the advance is how
-	 * many frames the engine consumed.
+	 * 0x58 holds counters, not a position: reading it returns the number of
+	 * frames the engine finished since the previous read and clears that
+	 * field, so the total has to be accumulated here.
+	 *
+	 * The previous version decoded a ring index out of 0x24 and treated the
+	 * difference as progress.  But 0x24 is not an index at all - the boot
+	 * loader runs with 1 there, and writing 42 into it by hand was the only
+	 * value that ever moved the transmitter, while 13, 14, 17, 76 and 0 did
+	 * nothing.  Reading it back therefore reported whatever had last been
+	 * written, so tx_completed marched in lockstep with tx_submitted while
+	 * MAC TX_FRAMES sat at zero: the driver was reporting its own write as
+	 * engine progress.
 	 */
+	u32 fin = readl(adapter->base + ZX_DMA_TX_DONE) & 0xffff;
+	u32 done, n, first, i;
+
+	adapter->tx_done_total += fin;
+	done = (adapter->tx_done_total - adapter->tx_hw_pos) & 0xffff;
+	if (done > adapter->tx_pending) {
+		adapter->tx_done_excess += done - adapter->tx_pending;
+		done = adapter->tx_pending;
+	}
+	n = done;
+	first = (adapter->tx_hw_pos) & (ZX_NUM_TX_DESC - 1);
+
 	for (i = 0; i < n; i++) {
-		u32 slot = (pos - n + i) & (ZX_NUM_TX_DESC - 1);
+		u32 slot = (first + i) & (ZX_NUM_TX_DESC - 1);
 
 		if (adapter->tx_bp_slot[slot] != 0xffff) {
 			zx_tx_bp_cache_put(adapter,
@@ -768,7 +794,7 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 			adapter->tx_bp_slot[slot] = 0xffff;
 		}
 	}
-	adapter->tx_hw_pos = pos;
+	adapter->tx_hw_pos = adapter->tx_done_total;
 	adapter->tx_complete_cnt += n;
 	adapter->tx_pending -= n;
 	if (adapter->tx_pending < ZX_TX_QUEUE_LIMIT) {
