@@ -299,8 +299,16 @@
 #define ZX_TAB1_ENTRIES		512
 
 /* DMA descriptor rings */
-#define ZX_NUM_TX_DESC		64	/* RING_CFG reads back 0x40 */
-#define ZX_TX_QUEUE_LIMIT	60	/* leave the ring a free slot */
+/*
+ * The ring length is fixed in the hardware, not by ZX_DMA_RING_CFG: the
+ * reference driver (the one the E2631 ships with, same SoC, transmit known
+ * good) allocates 1024 descriptors and still writes 0x00400040 to 0x3c.
+ * This driver used to allocate 64 because "RING_CFG reads back 0x40" and
+ * then point the engine at it; if the engine really walks 1024 slots, every
+ * fetch past 63 reads unrelated arena memory and the ring never drains.
+ */
+#define ZX_NUM_TX_DESC		1024
+#define ZX_TX_QUEUE_LIMIT	256
 #define ZX_TX_POLL_US		250	/* see zx_tx_kick() */
 /* NAPI poll period used when the TM interrupt does not reach the GIC */
 #define ZX_POLL_US		1000
