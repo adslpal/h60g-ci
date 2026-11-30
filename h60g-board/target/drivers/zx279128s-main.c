@@ -350,8 +350,10 @@ static void zx_mac_link_up(struct phylink_config *config,
 	zx_port_set_speed(priv->adapter, priv->port, speed, duplex);
 	zx_port_enable(priv->adapter, priv->port, true);
 
-	if (phy)
+	if (phy) {
+		priv->adapter->phy = phy;
 		zx_phy_tx_dac_fixup(phy);
+	}
 }
 
 static const struct phylink_mac_ops zx_phylink_mac_ops = {
@@ -850,6 +852,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	unsigned int len = skb->len;
 	__le32 *desc;
 	u32 tx_idx;
+	u32 queue;
 	u8 *buf, *buf_ptr;
 	int bp;
 
@@ -961,13 +964,21 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 	 *
 	 * Layout 3 is the receive layout mirrored, kept for comparison.
 	 */
+	/*
+	 * The queue id in d0 picks the traffic manager queue, and through it
+	 * the port the frame leaves by.  If a queue is not wired to anything
+	 * the engine takes the descriptor and never finishes it, which stalls
+	 * the whole ring, so being able to sweep the value without a reboot
+	 * is worth more than the two constants below.
+	 */
+	queue = adapter->txq_ovr < 64 ? adapter->txq_ovr :
+		((adapter->tx_mode & 3) == 1 ? ZX_TX_QUEUE_BOOT :
+		 ZX_PORT_TX_QUEUE(priv->port));
+
 	switch (adapter->tx_mode & 3) {
 	case 1:
 	case 2:
-		desc[0] = cpu_to_le32(0x80 |
-				      (((adapter->tx_mode & 3) == 1 ?
-					ZX_TX_QUEUE_BOOT :
-					ZX_PORT_TX_QUEUE(priv->port)) << 20));
+		desc[0] = cpu_to_le32(0x80 | (queue << 20));
 		desc[1] = cpu_to_le32(0x10000 | ((u32)(bp & 0x7f) << 25));
 		desc[2] = cpu_to_le32(0x80000000 |
 				      ((((u32)len - 1) >> 6) << 9) |
@@ -975,7 +986,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		desc[3] = cpu_to_le32(0x2 | ((u32)len << 2));
 		break;
 	case 3:
-		desc[0] = cpu_to_le32(0x80 | (ZX_PORT_TX_QUEUE(priv->port) << 20));
+		desc[0] = cpu_to_le32(0x80 | (queue << 20));
 		desc[1] = cpu_to_le32(0x10000);
 		desc[2] = cpu_to_le32(0x21000000 | ((len & 0x3fff) << 16));
 		desc[3] = cpu_to_le32(0x3 | ((len & 0x3fff) << 2));
@@ -983,7 +994,7 @@ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 		((u8 *)desc)[8] = (u8)(bp >> 7);
 		break;
 	default:
-		desc[0] = cpu_to_le32(0x80 | (ZX_PORT_TX_QUEUE(priv->port) << 20));
+		desc[0] = cpu_to_le32(0x80 | (queue << 20));
 		desc[3] = cpu_to_le32(0x3 | ((len & 0x3fff) << 2));
 		desc[1] = cpu_to_le32(0x10000);
 		desc[2] = cpu_to_le32(0x21000000 | ((len & 0x3fff) << 9));
@@ -1643,18 +1654,29 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 			   le32_to_cpu(d[2]), le32_to_cpu(d[3]));
 	}
 	/*
-	 * The TM side of the transmit queue: what the hardware has as the
-	 * budget for it, what it currently has counted in it, and where the
-	 * buffer window points.  A limit of zero here means the TM has no
-	 * buffers to put the frame in and must drop it.
+	 * The TM side of the transmit queues: what the hardware has as the
+	 * budget for a queue, what it currently has counted in it, and where
+	 * the buffer window points.  A limit of zero means the TM has no
+	 * buffers to put the frame in and has to drop it; a queue that does
+	 * not exist at all reads back the same way, which is exactly the
+	 * difference between "the frame leaves by the wrong port" and "the
+	 * engine waits forever on a queue nobody drains".
 	 */
 	{
-		u32 lim = 0, use = 0;
+		static const u8 qset[] = { 32, 40, 41, 42, 43, 44 };
+		u32 lim, use;
+		int q;
 
-		zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE, ZX_TX_QUEUE_BOOT, &lim);
-		zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE_USE, ZX_TX_QUEUE_BOOT, &use);
-		seq_printf(s, "tmq%u=limit:%08x use:%08x pool:%08x-end:%08x\n",
-			   ZX_TX_QUEUE_BOOT, lim, use,
+		for (q = 0; q < ARRAY_SIZE(qset); q++) {
+			lim = 0;
+			use = 0;
+			zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE, qset[q], &lim);
+			zx_tm_read0(adapter, ZX_TM_TABLE_QUEUE_USE, qset[q],
+				    &use);
+			seq_printf(s, "tmq%u=limit:%08x use:%08x\n",
+				   qset[q], lim, use);
+		}
+		seq_printf(s, "tmbuf pool:%08x end:%08x\n",
 			   readl(adapter->base + ZX_TM_BUF_POOL),
 			   readl(adapter->base + ZX_TM_BUF_POOL_END));
 	}
@@ -2291,15 +2313,27 @@ static ssize_t zx_eth_txdump_read(struct file *f, char __user *ubuf,
 	int i;
 
 	n += scnprintf(zx_txdump_buf + n, sizeof(zx_txdump_buf) - n,
-		       "mode=%u cur=%u pending=%u starved=%u done=%u\n",
+		       "mode=%u cur=%u pending=%u starved=%u done=%u "
+		       "ptr0=%08x ptr1=%08x c58=%08x c54=%08x\n",
 		       adapter->tx_mode, adapter->tx_cur_idx,
 		       adapter->tx_pending, adapter->tx_bp_starved,
-		       adapter->tx_done_total);
+		       adapter->tx_done_total,
+		       readl(adapter->base + ZX_DMA_TX_PTR0),
+		       readl(adapter->base + ZX_DMA_TX_PTR1),
+		       readl(adapter->base + ZX_DMA_TX_DONE),
+		       readl(adapter->base + ZX_DMA_TX_KICK));
 
+	/*
+	 * The slots that matter are the ones just behind the driver's tail:
+	 * those are the frames the engine is chewing on right now, and the
+	 * one it gave up on is always among them.
+	 */
 	for (i = 0; i < 8 && n < sizeof(zx_txdump_buf) - 240; i++) {
+		int slot = ((int)adapter->tx_cur_idx - 8 + i +
+			    ZX_NUM_TX_DESC) & (ZX_NUM_TX_DESC - 1);
 		__le32 *d = (__le32 *)adapter->tx_ring +
-			    i * (ZX_DESC_SIZE / sizeof(__le32));
-		int bp = adapter->tx_bp_slot[i];
+			    slot * (ZX_DESC_SIZE / sizeof(__le32));
+		int bp = adapter->tx_bp_slot[slot];
 		u8 *buf;
 		u32 *w;
 
@@ -2310,9 +2344,9 @@ static ssize_t zx_eth_txdump_read(struct file *f, char __user *ubuf,
 					ZX_BUF_SIZE, DMA_FROM_DEVICE);
 		w = (u32 *)buf;
 		n += scnprintf(zx_txdump_buf + n, sizeof(zx_txdump_buf) - n,
-			       "%d %08x %08x %08x %08x bp=%d\n"
+			       "s%-2d %08x %08x %08x %08x bp=%d\n"
 			       "  %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			       i, le32_to_cpu(d[0]), le32_to_cpu(d[1]),
+			       slot, le32_to_cpu(d[0]), le32_to_cpu(d[1]),
 			       le32_to_cpu(d[2]), le32_to_cpu(d[3]), bp,
 			       w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
 		dma_sync_single_for_device(adapter->dev,
@@ -2326,6 +2360,172 @@ static ssize_t zx_eth_txdump_read(struct file *f, char __user *ubuf,
 static const struct file_operations zx_eth_txdump_fops = {
 	.owner	= THIS_MODULE,
 	.read	= zx_eth_txdump_read,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
+ * txreset: start the transmit ring over from slot 0.
+ *
+ * A few dozen frames after boot the engine stops reporting completions while
+ * 0x58 keeps counting whatever the driver publishes, so every queue ends up
+ * stopped and no descriptor layout can be compared without rebooting the
+ * board first -- and booting this kernel costs a power cycle plus a TFTP
+ * session.  Writing 1 here empties the ring, zeroes both pointers and clears
+ * the driver's own bookkeeping, so the next frame is descriptor 0.
+ */
+static ssize_t zx_eth_txreset_write(struct file *f, const char __user *ubuf,
+				    size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&adapter->tx_lock, flags);
+	for (i = 0; i < ZX_NUM_TX_DESC; i++)
+		adapter->tx_bp_slot[i] = 0xffff;
+	memset(adapter->tx_ring, 0, ZX_NUM_TX_DESC * ZX_DESC_SIZE);
+	adapter->tx_cur_idx = 0;
+	adapter->tx_hw_pos = 0;
+	adapter->tx_done_total = 0;
+	adapter->tx_pending = 0;
+	adapter->tx_complete_cnt = 0;
+	writel(0, adapter->base + ZX_DMA_TX_PTR0);
+	writel(0, adapter->base + ZX_DMA_TX_PTR1);
+	writel(1, adapter->base + ZX_DMA_TX_KICK);
+	spin_unlock_irqrestore(&adapter->tx_lock, flags);
+
+	for (i = 0; i < ZX_NUM_PORTS; i++)
+		if (adapter->ports[i])
+			netif_wake_queue(adapter->ports[i]);
+	return len;
+}
+
+static const struct file_operations zx_eth_txreset_fops = {
+	.owner	= THIS_MODULE,
+	.write	= zx_eth_txreset_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
+ * txw: poke one word of a transmit descriptor, or one DMA register.
+ *
+ *   echo "d <slot> <word 0-3> <value>" > txw
+ *   echo "r <dma offset> <value>"      > txw
+ */
+static ssize_t zx_eth_txw_write(struct file *f, const char __user *ubuf,
+				size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	char buf[64];
+	unsigned int a, b;
+	u32 val;
+	char op;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (sscanf(buf, " %c %i %i %x", &op, &a, &b, &val) != 4)
+		return -EINVAL;
+
+	if (op == 'd') {
+		__le32 *d;
+
+		if (a >= ZX_NUM_TX_DESC || b > 3)
+			return -EINVAL;
+		d = (__le32 *)adapter->tx_ring +
+		    a * (ZX_DESC_SIZE / sizeof(__le32));
+		d[b] = cpu_to_le32(val);
+		dma_wmb();
+		dma_sync_single_for_device(adapter->dev,
+					   ZX_POOL_DMA(adapter, d),
+					   ZX_DESC_SIZE, DMA_TO_DEVICE);
+	} else if (op == 'r') {
+		writel(val, adapter->base + ZX_DMA_BASE + (a & 0xfff));
+	} else {
+		return -EINVAL;
+	}
+	return len;
+}
+
+static const struct file_operations zx_eth_txw_fops = {
+	.owner	= THIS_MODULE,
+	.write	= zx_eth_txw_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
+ * phyrw: read or write a register of the port's PHY, extended ones included.
+ *
+ *   echo "r 0"     > phyrw; cat phyrw     standard register 0
+ *   echo "r 0xb676" > phyrw; cat phyrw    extended, through 0x10/0x11
+ *   echo "w 0xb676 0x0007" > phyrw
+ *
+ * Whether the copper transmitter of this PHY is armed at all is the one
+ * question the register window cannot answer, and it decides between "the
+ * switch drops our frames" and "the wire never sees them".
+ */
+static char zx_phyrw_buf[128];
+
+static ssize_t zx_eth_phyrw_write(struct file *f, const char __user *ubuf,
+				  size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	struct phy_device *phy = adapter->phy;
+	char buf[64];
+	unsigned int reg, val = 0;
+	char op;
+	int ret;
+
+	if (!phy)
+		return -ENODEV;
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (sscanf(buf, " %c %i %i", &op, &reg, &val) < 2)
+		return -EINVAL;
+
+	if (reg > 0x1f) {
+		ret = phy_write(phy, 0x10, reg);
+		if (ret < 0)
+			return ret;
+		reg = 0x11;
+	}
+
+	if (op == 'r') {
+		ret = phy_read(phy, reg);
+		if (ret < 0)
+			return ret;
+		scnprintf(zx_phyrw_buf, sizeof(zx_phyrw_buf), "%04x\n",
+			  (u16)ret);
+	} else if (op == 'w') {
+		ret = phy_write(phy, reg, val);
+		if (ret < 0)
+			return ret;
+		scnprintf(zx_phyrw_buf, sizeof(zx_phyrw_buf), "ok\n");
+	} else {
+		return -EINVAL;
+	}
+	return len;
+}
+
+static ssize_t zx_eth_phyrw_read(struct file *f, char __user *ubuf,
+				 size_t len, loff_t *off)
+{
+	return simple_read_from_buffer(ubuf, len, off, zx_phyrw_buf,
+				       strlen(zx_phyrw_buf));
+}
+
+static const struct file_operations zx_eth_phyrw_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_phyrw_read,
+	.write	= zx_eth_phyrw_write,
 	.open	= simple_open,
 	.llseek	= default_llseek,
 };
@@ -2421,6 +2621,11 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_file("bufdump", 0600, dir, adapter, &zx_eth_bufdump_fops);
 	debugfs_create_file("memdump", 0600, dir, adapter, &zx_eth_memdump_fops);
 	debugfs_create_file("txdump", 0400, dir, adapter, &zx_eth_txdump_fops);
+	debugfs_create_file("txreset", 0200, dir, adapter,
+			    &zx_eth_txreset_fops);
+	debugfs_create_file("txw", 0200, dir, adapter, &zx_eth_txw_fops);
+	debugfs_create_u32("txq", 0600, dir, &adapter->txq_ovr);
+	debugfs_create_file("phyrw", 0600, dir, adapter, &zx_eth_phyrw_fops);
 	adapter->gicd = devm_ioremap(adapter->dev, ZX_GIC_DIST_BASE, 0x1000);
 	if (adapter->gicd)
 		debugfs_create_devm_seqfile(adapter->dev, "irq_probe", dir,
@@ -2478,6 +2683,7 @@ static int zx_eth_probe(struct platform_device *pdev)
 	 * board.  tx_mode can override it from debugfs at run time.
 	 */
 	adapter->tx_mode = 1;
+	adapter->txq_ovr = 0xffffffff;
 	spin_lock_init(&adapter->tx_lock);
 	spin_lock_init(&adapter->tx_bp_lock);
 	spin_lock_init(&adapter->bmu_free_lock);
