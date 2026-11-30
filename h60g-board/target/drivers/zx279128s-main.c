@@ -840,6 +840,7 @@ static u32 zx_tx_hdr[4];
 static bool zx_tx_hdr_arm;
 static int zx_bufdump_bp = -1;
 static char zx_memdump_buf[1024];
+static char zx_txdump_buf[2048];
 
 static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
 {
@@ -2182,22 +2183,45 @@ static ssize_t zx_eth_memdump_read(struct file *f, char __user *ubuf,
 	base = zx_memdump_addr & 0xfffff000u;
 	off_in_page = zx_memdump_addr - base;
 
-	map = ioremap(base, 0x1000);
-	if (!map)
-		return -ENOMEM;
-
 	n = scnprintf(zx_memdump_buf, sizeof(zx_memdump_buf),
 		      "phys %08x (%u words)\n", zx_memdump_addr, words);
-	for (i = 0; i < words && n < sizeof(zx_memdump_buf) - 32; i++) {
-		u32 v;
 
-		if (off_in_page + 4 * i >= 0x1000)
-			break;
-		v = readl(map + off_in_page + 4 * i);
-		n += scnprintf(zx_memdump_buf + n, sizeof(zx_memdump_buf) - n,
-			       "%08x %08x\n", zx_memdump_addr + 4 * i, v);
+	if (zx_memdump_addr < 0x90000000u) {
+		/*
+		 * DRAM.  It is already in the linear map, so ioremap() on it
+		 * fails with "Out of memory" (the page is mapped and cannot be
+		 * remapped) -- that is why reading the descriptor ring used to
+		 * return -ENOMEM.  Walk the linear map instead.  The DMA pool
+		 * is allocated coherent, so these reads see what the engine
+		 * wrote.
+		 */
+		const u32 *p = (const u32 *)phys_to_virt(base);
+
+		for (i = 0; i < words && n < sizeof(zx_memdump_buf) - 32; i++) {
+			if (off_in_page + 4 * i >= 0x1000)
+				break;
+			n += scnprintf(zx_memdump_buf + n,
+				       sizeof(zx_memdump_buf) - n,
+				       "%08x %08x\n", zx_memdump_addr + 4 * i,
+				       p[(off_in_page + 4 * i) / 4]);
+		}
+	} else {
+		map = ioremap(base, 0x1000);
+		if (!map)
+			return -ENOMEM;
+
+		for (i = 0; i < words && n < sizeof(zx_memdump_buf) - 32; i++) {
+			u32 v;
+
+			if (off_in_page + 4 * i >= 0x1000)
+				break;
+			v = readl((u8 __iomem *)map + off_in_page + 4 * i);
+			n += scnprintf(zx_memdump_buf + n,
+				       sizeof(zx_memdump_buf) - n,
+				       "%08x %08x\n", zx_memdump_addr + 4 * i, v);
+		}
+		iounmap(map);
 	}
-	iounmap(map);
 
 	ret = simple_read_from_buffer(ubuf, len, off, zx_memdump_buf, n);
 	return ret;
@@ -2235,6 +2259,73 @@ static const struct file_operations zx_eth_memdump_fops = {
 	.owner	= THIS_MODULE,
 	.read	= zx_eth_memdump_read,
 	.write	= zx_eth_memdump_write,
+	.open	= simple_open,
+	.llseek	= default_llseek,
+};
+
+/*
+ * txdump: the ring the driver fills, next to the frames in it.
+ *
+ *   cat txdump
+ *
+ * A transmit descriptor is 16 bytes.  Printing the eight slots the driver
+ * last filled together with the first 32 bytes of the buffer each one
+ * points at is the only way to tell whether what the driver writes is what
+ * the engine expects.  The decoded sample of a ring that did transmit
+ * (rev48, captured while the boot loader was pinging) is:
+ *
+ *     d0 = 02000080   0x80 | queue << 20, queue = 32
+ *     d1 = 20010000   0x10000 | (bp & 0x7f) << 25, bp = 16
+ *     d2 = 80000000   0x80000000 (valid) | bp >> 7 | blk << 9
+ *     d3 = 000000aa   0x2 | len << 2, len = 42
+ *
+ * The 16 bytes before the frame are the switch tag; word 0 has to carry
+ * ZX_CLA_W0_FWD (bit 24) and the egress port in bits 15-12, or the switch
+ * drops the frame without telling the MAC counters anything.
+ */
+static ssize_t zx_eth_txdump_read(struct file *f, char __user *ubuf,
+				  size_t len, loff_t *off)
+{
+	struct zx_eth_adapter *adapter = f->private_data;
+	size_t n = 0;
+	int i;
+
+	n += scnprintf(zx_txdump_buf + n, sizeof(zx_txdump_buf) - n,
+		       "mode=%u cur=%u pending=%u starved=%u done=%u\n",
+		       adapter->tx_mode, adapter->tx_cur_idx,
+		       adapter->tx_pending, adapter->tx_bp_starved,
+		       adapter->tx_done_total);
+
+	for (i = 0; i < 8 && n < sizeof(zx_txdump_buf) - 240; i++) {
+		__le32 *d = (__le32 *)adapter->tx_ring +
+			    i * (ZX_DESC_SIZE / sizeof(__le32));
+		int bp = adapter->tx_bp_slot[i];
+		u8 *buf;
+		u32 *w;
+
+		if (bp >= ZX_NUM_BUFFERS)
+			continue;
+		buf = (u8 *)adapter->buffer_pool + (u32)bp * ZX_BUF_SIZE;
+		dma_sync_single_for_cpu(adapter->dev, ZX_POOL_DMA(adapter, buf),
+					ZX_BUF_SIZE, DMA_FROM_DEVICE);
+		w = (u32 *)buf;
+		n += scnprintf(zx_txdump_buf + n, sizeof(zx_txdump_buf) - n,
+			       "%d %08x %08x %08x %08x bp=%d\n"
+			       "  %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			       i, le32_to_cpu(d[0]), le32_to_cpu(d[1]),
+			       le32_to_cpu(d[2]), le32_to_cpu(d[3]), bp,
+			       w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+		dma_sync_single_for_device(adapter->dev,
+					   ZX_POOL_DMA(adapter, buf),
+					   ZX_BUF_SIZE, DMA_FROM_DEVICE);
+	}
+
+	return simple_read_from_buffer(ubuf, len, off, zx_txdump_buf, n);
+}
+
+static const struct file_operations zx_eth_txdump_fops = {
+	.owner	= THIS_MODULE,
+	.read	= zx_eth_txdump_read,
 	.open	= simple_open,
 	.llseek	= default_llseek,
 };
@@ -2329,6 +2420,7 @@ static void zx_eth_debugfs_init(struct zx_eth_adapter *adapter)
 	debugfs_create_file("txhdr", 0600, dir, adapter, &zx_eth_txhdr_fops);
 	debugfs_create_file("bufdump", 0600, dir, adapter, &zx_eth_bufdump_fops);
 	debugfs_create_file("memdump", 0600, dir, adapter, &zx_eth_memdump_fops);
+	debugfs_create_file("txdump", 0400, dir, adapter, &zx_eth_txdump_fops);
 	adapter->gicd = devm_ioremap(adapter->dev, ZX_GIC_DIST_BASE, 0x1000);
 	if (adapter->gicd)
 		debugfs_create_devm_seqfile(adapter->dev, "irq_probe", dir,
