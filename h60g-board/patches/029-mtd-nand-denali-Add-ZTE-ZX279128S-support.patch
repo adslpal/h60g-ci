@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: H60G OpenWrt Project
+Date: Sun, 30 Nov 2026 22:00:00 +0800
+Subject: [PATCH] mtd: nand: denali: Add ZTE ZX279128S support
+
+Add compatible string and platform data for the ZTE ZX279128S SoC's
+integrated Denali NAND controller.
+
+The ZX279128S uses a standard Denali NAND IP with parallel (non-SPI)
+interface. The vendor's Linux 4.1 kernel uses the same mainline
+denali.c + denali_dt.c drivers, confirming hardware compatibility.
+
+ECC parameters (512-byte step, 8-bit strength, 24-bit max) are chosen
+to match the Toshiba TC58NVG1S3B 256MiB SLC NAND (2KiB page + 64B OOB).
+The oob_skip_bytes value must be confirmed from the hardware
+SPARE_AREA_SKIP_BYTES register (0x230) at runtime.
+
+Signed-off-by: H60G OpenWrt Project
+---
+
+diff --git a/drivers/mtd/nand/raw/denali_dt.c b/drivers/mtd/nand/raw/denali_dt.c
+index xxxxxxx..yyyyyyy 100644
+--- a/drivers/mtd/nand/raw/denali_dt.c
++++ b/drivers/mtd/nand/raw/denali_dt.c
+@@ -30,6 +30,14 @@ NAND_ECC_CAPS_SINGLE(denali_socfpga_ecc_caps, denali_calc_ecc_bytes,
+ 		     512, 8, 15);
++NAND_ECC_CAPS_SINGLE(denali_zte_ecc_caps, denali_calc_ecc_bytes,
++		     512, 8, 24);
++
++static const struct denali_dt_data denali_zte_data = {
++	.caps = 0,
++	.oob_skip_bytes = 2,
++	.ecc_caps = &denali_zte_ecc_caps,
++};
++
+ static const struct denali_dt_data denali_socfpga_data = {
+ 	.caps = DENALI_CAP_HW_ECC_FIXUP,
+ 	.oob_skip_bytes = 2,
+@@ -60,6 +68,9 @@ static const struct of_device_id denali_nand_dt_ids[] = {
+ 	{ .compatible = "altr,socfpga-denali-nand",
+ 	  .data = &denali_socfpga_data, },
++	{ .compatible = "zte,zx279128s-denali-nand",
++	  .data = &denali_zte_data, },
+ 	{ .compatible = "socionext,uniphier-denali-nand-v5a",
+ 	  .data = &denali_uniphier_v5a_data, },
+ 	{ .compatible = "socionext,uniphier-denali-nand-v5b",
+diff --git a/Documentation/devicetree/bindings/mtd/denali,nand.yaml b/Documentation/devicetree/bindings/mtd/denali,nand.yaml
+index aaaaaaa..bbbbbbb 100644
+--- a/Documentation/devicetree/bindings/mtd/denali,nand.yaml
++++ b/Documentation/devicetree/bindings/mtd/denali,nand.yaml
+@@ -15,6 +15,7 @@ properties:
+     enum:
+       - altr,socfpga-denali-nand
+       - socionext,uniphier-denali-nand-v5a
+       - socionext,uniphier-denali-nand-v5b
++      - zte,zx279128s-denali-nand
+--
+2.55.0
