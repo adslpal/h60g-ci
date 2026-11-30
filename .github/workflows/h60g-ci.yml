@@ -59,12 +59,15 @@ jobs:
 
       - name: Clone the E2631 kit
         env:
-          # The kit is upstream of us and moves: on 2026-11-30 it merged three
-          # PRs, one of which rewrote ppe.c underneath our overlay, so
-          # bootstrap's "is the overlay still a bounded diff" guard tripped.
-          # The H60G layer is cut against this exact commit; bump it only
-          # after re-cutting the overlay.
-          KIT_PIN: b4c310436a71459f39e1d3c6806078adeeaf2a66
+          # The kit is upstream of us and moves.  On 2026-11-30 it merged two
+          # more PRs (PPPoE offload, then the Wi-Fi IDM path).  The IDM merge
+          # grew overlay/zx279128s-ppe.c to +288/-23 against the pinned base,
+          # past the kit's own 210-line budget, so bootstrap's "is this still a
+          # bounded diff" guard aborts.  72775d3 is the PPPoE merge: base SHA
+          # db8b8d4 (unchanged), ppe.c at +191/-15, guard passes.  We are a
+          # wired router and need none of the IDM work.  Bump only together
+          # with a re-cut of the overlay.
+          KIT_PIN: 72775d3766b78fa3436b7c7e7575f64ae8a5d0a3
         run: |
           set -euo pipefail
           if git init -q "$KIT_DIR" &&
