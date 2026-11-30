@@ -58,9 +58,28 @@ jobs:
             ccache-${{ runner.os }}-
 
       - name: Clone the E2631 kit
+        env:
+          # The kit is upstream of us and moves: on 2026-11-30 it merged three
+          # PRs, one of which rewrote ppe.c underneath our overlay, so
+          # bootstrap's "is the overlay still a bounded diff" guard tripped.
+          # The H60G layer is cut against this exact commit; bump it only
+          # after re-cutting the overlay.
+          KIT_PIN: b4c310436a71459f39e1d3c6806078adeeaf2a66
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/Zlion-Y/zte-e2631-openwrt "$KIT_DIR"
+          if git init -q "$KIT_DIR" &&
+             git -C "$KIT_DIR" remote add origin \
+               https://github.com/Zlion-Y/zte-e2631-openwrt &&
+             git -C "$KIT_DIR" fetch -q --depth 1 origin "$KIT_PIN"; then
+            git -C "$KIT_DIR" checkout -q FETCH_HEAD
+            echo "kit pinned to $KIT_PIN"
+          else
+            echo "pin fetch failed, falling back to branch head"
+            rm -rf "$KIT_DIR"
+            git clone --depth 1 \
+              https://github.com/Zlion-Y/zte-e2631-openwrt "$KIT_DIR"
+          fi
+          git -C "$KIT_DIR" log --oneline -1
           ls "$KIT_DIR"
 
       - name: Bootstrap pinned OpenWrt base + E2631 overlay
