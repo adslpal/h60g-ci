@@ -283,16 +283,25 @@
 #define ZX_BUF_POOL_SIZE	(ZX_NUM_BUFFERS * ZX_BUF_SIZE)
 
 /*
- * Transmit takes its buffers out of the traffic the receive path hands back
- * to the BMU.  The software allocation handshake (BUF_ALLOC at 0x348014) is
- * inert on this part: every request reads back zero and the id register
- * never raises its valid bit, so the driver could never obtain a buffer that
- * way and dropped every frame before it reached the ring.  The receive path
- * gets one buffer index per frame and returns it with a single write, which
- * works, so those indices are borrowed for a while instead and handed back
- * when the frame has gone out.
+ * Transmit buffers.
+ *
+ * The software allocation handshake (BUF_ALLOC at 0x348014) reads back zero
+ * on this part and the id register never raises its valid bit, so the driver
+ * cannot obtain a buffer that way.  The old workaround was to borrow the
+ * indices the receive path hands back -- but the receive path never hands
+ * any back: it only counts and releases *slots*, the reason code and the
+ * buffer index stay inside the ring.  So the cache below was filled from a
+ * source that does not exist, stayed empty, and every transmit was dropped
+ * before a descriptor was built (tx_bp_starved climbing, tx_submitted 0).
+ *
+ * Instead take a fixed slice off the top of the pool.  The receive ring is
+ * filled once at probe from the bottom (bp 0..1620 as observed) and cycles
+ * the same slots for ever, so the top of the pool is never touched by it.
+ * The buffers are addressed as phys = ZX_TM_BUF_POOL + bp * ZX_BUF_SIZE,
+ * which works for any index inside the pool.
  */
-#define ZX_TX_BP_CACHE		32
+#define ZX_TX_BP_CACHE		512
+#define ZX_TX_BP_FIRST		(ZX_NUM_BUFFERS - ZX_TX_BP_CACHE)
 
 /* Free-index tables (written big-endian u16 per U-Boot convention) */
 #define ZX_TAB0_ENTRIES		ZX_NUM_BUFFERS
