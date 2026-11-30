@@ -182,12 +182,48 @@ sed -i -e "\|^$MARK\$|d" \
 # same address, otherwise earlycon itself reproduces the bug.
 printf '%s\n' "$MARK" \
 	'CONFIG_CMDLINE_BOOL=y' \
-	'CONFIG_CMDLINE="console=ttyAMA0,115200n8 earlycon=pl011,0x94404004 keep_bootcon"' \
+	'CONFIG_CMDLINE="console=ttyAMA0,115200n8 earlycon=pl011,0x94404004 keep_bootcon nowatchdog panic=0"' \
 	'CONFIG_CMDLINE_FORCE=y' \
 	'CONFIG_SERIAL_EARLYCON=y' \
 	'CONFIG_SERIAL_AMBA_PL011_EARLYCON=y' >> "$CFG"
-echo "cmdline: console + earlycon=pl011,0x94404004 (vendor PL011 shifted +4, REV8)"
+echo "cmdline: console + earlycon=pl011,0x94404004 + nowatchdog (REV8+M0)"
 echo "kernel is zImage+appended-DTB, ih_load=0x48008000 (AUTO_ZRELADDR unpacks there)"
+
+# --- 4b. denali parallel NAND (M0) -----------------------------------------
+# Enable the Denali NAND controller driver so the kernel can see the 256MiB
+# parallel NAND (Toshiba TC58NVG1S3B). Without this, /proc/mtd is empty and
+# no flash partitions are visible.
+DENALI_MARK='# H60G: denali parallel NAND support (apply-h60g.sh)'
+sed -i -e "\|^$DENALI_MARK\$|d" \
+       -e '/^CONFIG_MTD_NAND_DENALI=/d' \
+       -e '/^CONFIG_MTD_NAND_DENALI_DT=/d' \
+       "$CFG"
+printf '%s\n' "$DENALI_MARK" \
+	'CONFIG_MTD_NAND_DENALI=y' \
+	'CONFIG_MTD_NAND_DENALI_DT=y' >> "$CFG"
+echo "nand: denali parallel NAND driver enabled (MTD_NAND_DENALI_DT)"
+
+# Copy denali patch if present
+PATCH_SRC="$HERE/patches"
+PATCH_DST="$TREE/target/linux/sanechips/patches-6.18"
+if [ -d "$PATCH_SRC" ] && [ -n "$(ls -A "$PATCH_SRC"/*.patch 2>/dev/null)" ]; then
+	for f in "$PATCH_SRC"/*.patch; do
+		[ -f "$f" ] || continue
+		cp "$f" "$PATCH_DST/$(basename "$f")"
+		echo "  patch: $(basename "$f")"
+	done
+fi
+
+# Include nand-utils in the image for nanddump/nandwrite/flash_erase
+NANDUTILS_MARK='# H60G: nand-utils for flash access'
+sed -i -e "\|^$NANDUTILS_MARK\$|d" \
+       -e '/^CONFIG_PACKAGE_nand-utils=/d' \
+       -e '/^CONFIG_PACKAGE_mtd-utils=/d' \
+       "$CFG"
+printf '%s\n' "$NANDUTILS_MARK" \
+	'CONFIG_PACKAGE_nand-utils=y' \
+	'CONFIG_PACKAGE_mtd-utils=y' >> "$CFG"
+echo "nand: nand-utils + mtd-utils included in image"
 
 # --- 5. bring-up driver overlay (REV31) -------------------------------------
 # The stock zx279128s driver leaves the DMA engine idle on the H60G (ZX279127S):
