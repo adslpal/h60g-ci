@@ -697,14 +697,18 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	adapter->rx_bp_max = 0;
 	memset(adapter->tx_bp_slot, 0xff, sizeof(adapter->tx_bp_slot));
 
-	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING_BASE);
 	/*
-	 * 厂商代码把 TX 环基址写在 0x60，本驱动写在 0x50（U-Boot 里 0x50
-	 * 装的确实是它自己的环地址 0x429c0000）。两个都写，由 tx_ring_60
-	 * 决定写不写第二个；哪一种能让引擎真正取指，上板一比就知道。
+	 * 0x50 is not the ring base.  The reference driver writes
+	 * "buffer pool + 0xb00000" here -- a 1 MiB descriptor area that sits
+	 * between the buffer pool and the ring (the ring lives at pool +
+	 * 0xc00000).  This driver used to write the ring address into 0x50,
+	 * which is what the boot loader happens to have there on this board,
+	 * so the mistake looked plausible for a long time.  The ring base
+	 * register is 0x60, and it is write-only (it always reads back 0).
 	 */
-	if (adapter->tx_ring_60)
-		writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
+	writel((u32)adapter->buf_pool_dma + ZX_AREA50_OFFSET,
+	       base + ZX_DMA_TX_RING_BASE);
+	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
 	writel(0x00400040,             base + ZX_DMA_RING_CFG);
 	readl(base + ZX_DMA_TX_DONE);
 
@@ -2563,21 +2567,20 @@ static ssize_t zx_eth_txreset_write(struct file *f, const char __user *ubuf,
 	adapter->tx_pending = 0;
 	adapter->tx_complete_cnt = 0;
 	/*
-	 * Re-arm the transmit side exactly as the boot loader leaves it: ring
-	 * base, 4 KiB per descriptor, one transfer per descriptor, 64 slots,
-	 * 4 words per descriptor.  Everything here is what a working engine
-	 * runs with, so a reset cannot end up worse than a fresh boot.
+	 * Re-arm the transmit side the way the reference driver does: the
+	 * 1 MiB area at pool+0xb00000 in 0x50, the ring in 0x60 (write-only),
+	 * 4 KiB per descriptor, one transfer per descriptor, and the queue
+	 * number the reference leaves in 0x20/0x24.
 	 */
-	writel((u32)adapter->tx_ring_dma, adapter->base + ZX_DMA_TX_RING_BASE);
-	if (adapter->tx_ring_60)
-		writel((u32)adapter->tx_ring_dma,
-		       adapter->base + ZX_DMA_TX_RING);
+	writel((u32)adapter->buf_pool_dma + ZX_AREA50_OFFSET,
+	       adapter->base + ZX_DMA_TX_RING_BASE);
+	writel((u32)adapter->tx_ring_dma, adapter->base + ZX_DMA_TX_RING);
 	writel(0x1000, adapter->base + ZX_DMA_BASE + 0x28);
 	writel(1, adapter->base + ZX_DMA_BASE + 0x2c);
-	writel(4, adapter->base + ZX_DMA_BASE + 0x48);
 	writel(0x00400040, adapter->base + ZX_DMA_RING_CFG);
 	writel(32, adapter->base + ZX_DMA_TX_PTR0);
 	writel(32, adapter->base + ZX_DMA_TX_PTR1);
+	readl(adapter->base + ZX_DMA_TX_DONE_V);
 	adapter->tx_done_v_total = 0;
 	if (adapter->tx_kick_mode == 1 || adapter->tx_kick_mode == 2)
 		writel(1, adapter->base + ZX_DMA_TX_KICK_V);
@@ -2871,16 +2874,14 @@ static int zx_eth_probe(struct platform_device *pdev)
 
 	adapter->dev = dev;
 	/*
-	 * Default to the boot loader's descriptor layout on the boot loader's
-	 * egress queue: that combination is the only one seen working on this
-	 * board.  tx_mode can override it from debugfs at run time.
+	 * Default to the reference driver's transmit path, because it is the
+	 * only one known to move frames on this SoC family: layout 0 (the
+	 * 0x21000000 descriptor), the port's own egress queue (40 + port),
+	 * and the 0x64 doorbell.  Every piece can be overridden from debugfs
+	 * (tx_mode / txq / txk / txr60) without a reboot.
 	 */
-	adapter->tx_mode = 1;
+	adapter->tx_mode = 0;
 	adapter->txq_ovr = 0xffffffff;
-	/*
-	 * 默认走厂商那一组：0x24 保持静态队列号，每帧只踢 0x64。老写法在
-	 * 这块板上跑了两百多版都没让引擎取描述符，不值得再当默认值。
-	 */
 	adapter->tx_kick_mode = 1;
 	adapter->tx_ring_60 = 1;
 	spin_lock_init(&adapter->tx_lock);
