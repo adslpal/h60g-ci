@@ -175,7 +175,16 @@
  * to; that alone kept every frame in the ring.
  */
 #define ZX_DMA_TX_KICK		(ZX_DMA_BASE + 0x54)
-#define ZX_DMA_TX_START		(ZX_DMA_BASE + 0x64)	/* legacy, no effect */
+/*
+ * 厂商 pon_tm_dma_init() 用的是另外一组：环基址 0x60、门铃 0x64、完成数
+ * 0x68，而且把 0x20/0x24 当作**静态配置**写 32（TM 队列号），每帧只写一次
+ * 门铃。上板实测这一组不成立时，0x24 每帧被改一次的写法也不成立 ——
+ * 所以两种都留成运行时可切（txk），一次上电就能扫完。
+ *
+ * 读 0x68 会清零，和 0x58 低 16 位一个语义。
+ */
+#define ZX_DMA_TX_KICK_V	(ZX_DMA_BASE + 0x64)	/* vendor doorbell */
+#define ZX_DMA_TX_DONE_V	(ZX_DMA_BASE + 0x68)	/* vendor, clears on read */
 /*
  * Frames sent, cleared by the read.  0x68 looks like the vendor's completion
  * count and is what the ported driver used, but it never moves on this part:
@@ -403,6 +412,9 @@ struct zx_eth_adapter {
 	u32			tx_complete_cnt;
 	u32			tx_done_excess;
 	u32			tx_done_total;		/* 0x58 only counts since last read */
+	u32			tx_done_v_total;	/* 0x68, same semantics */
+	u32			tx_kick_mode;		/* which doorbell, see zx_eth_xmit */
+	u32			tx_ring_60;		/* also publish the ring to 0x60 */
 	u32			bmu_free_slots;
 	u32			bmu_alloc_fail;
 	u32			bmu_alloc_late;		/* buffers of timed-out requests */
